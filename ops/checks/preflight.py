@@ -29,7 +29,8 @@ def check_catalog(root: Path) -> List[Row]:
     rows: List[Row] = [("통과", "카탈로그 버전", f"version {cat['version']}")]
     for surface, spec in cat["surfaces"].items():
         for k, ks in spec["keys"].items():
-            if ks.get("type") not in ("string", "integer", "number", "boolean"):
+            if ks.get("type") not in ("string", "integer", "number", "boolean", "object") or \
+                    (ks.get("type") == "object") != (ks.get("records") == "dns"):
                 rows.append(("실패", f"{surface}:{k}", f"지원하지 않는 형식 {ks.get('type')}"))
         p = root / surface
         if p.exists():

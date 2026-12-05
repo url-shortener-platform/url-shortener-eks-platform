@@ -169,6 +169,9 @@ def schema_for(cat: Dict[str, Any], surface: str) -> Dict[str, Any]:
         for f in ("enum", "minimum", "maximum"):
             if f in spec:
                 p[f] = spec[f]
+        if spec.get("records") == "dns":  # 레코드 묶음(이름 → 종류·값·TTL). 규칙은 카탈로그에서 그대로 넘긴다
+            p["maxProperties"] = spec["max_items"]
+            p["x-ops-records"] = {f: spec[f] for f in DNS_RULE_FIELDS}
         props[k] = p
     return {"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object",
             "additionalProperties": False, "required": sorted(keys), "properties": props}
@@ -183,6 +186,8 @@ def _type_ok(v: Any, t: str) -> bool:
         return isinstance(v, str)
     if t == "boolean":
         return isinstance(v, bool)
+    if t == "object":
+        return isinstance(v, dict)
     return False
 
 
@@ -210,6 +215,59 @@ def validate(schema: Dict[str, Any], data: Any, rule: str = "V3") -> List[Findin
             out.append(finding(rule, k, f"{p['minimum']}보다 작음", {"minimum": p["minimum"], "maximum": p.get("maximum")}))
         if "maximum" in p and v > p["maximum"]:
             out.append(finding(rule, k, f"{p['maximum']}보다 큼", {"minimum": p.get("minimum"), "maximum": p["maximum"]}))
+        if "maxProperties" in p and len(v) > p["maxProperties"]:
+            out.append(finding(rule, k, f"항목이 {p['maxProperties']}개를 넘음", {"max_items": p["maxProperties"]}))
+        if "x-ops-records" in p:
+            out += dns_record_errors(k, v, p["x-ops-records"], rule)
+    return out
+
+
+# ---- DNS 레코드 규칙(설계 결정 2·T3). terraform/modules/dns_values의 변수 검증과 같은 규칙이다 ----
+# 이름은 하위 존 안의 상대 이름만, 종류는 A(NLB alias 별칭)·CNAME·TXT만, NS·SOA·IP·비밀값 패턴은 거절.
+DNS_RULE_FIELDS = ("record_types", "alias_targets", "cname_suffix", "ttl_min", "ttl_max")
+DNS_LABEL = r"_?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+DNS_NAME_RE = re.compile(rf"{DNS_LABEL}(?:\.{DNS_LABEL})*")
+DNS_HOST_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+")
+IPV4_RE = re.compile(r"(?:^|[^0-9])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?:[^0-9]|$)")
+SECRET_RE = re.compile(r"(?:AKIA|ASIA)[A-Z0-9]{16}|gh[pousr]_[A-Za-z0-9]{20,}|xox[abposr]-|sk-[A-Za-z0-9_-]{20,}|-----BEGIN")
+DNS_RECORD_FIELDS = ("type", "value", "ttl")
+
+
+def dns_record_errors(key: str, records: Dict[str, Any], rules: Dict[str, Any], rule: str = "V3") -> List[Finding]:
+    out: List[Finding] = []
+    for name in sorted(records):
+        rec, field = records[name], f"{key}.{name}"
+        if not isinstance(name, str) or len(name) > 100 or not DNS_NAME_RE.fullmatch(name):
+            out.append(finding(rule, field, "하위 존 안의 상대 이름이 아님(소문자·숫자·하이픈, 점으로 구분)", "예: status"))
+            continue
+        if not isinstance(rec, dict):
+            out.append(finding(rule, field, "레코드가 객체가 아님", list(DNS_RECORD_FIELDS)))
+            continue
+        extra = sorted(set(rec) - set(DNS_RECORD_FIELDS))
+        if extra or "type" not in rec or "value" not in rec:
+            out.append(finding(rule, field, "type·value(·ttl) 외 필드가 있거나 필수 필드가 없음", list(DNS_RECORD_FIELDS)))
+            continue
+        typ, val, ttl = rec["type"], rec["value"], rec.get("ttl", 300)
+        if typ not in rules["record_types"]:
+            out.append(finding(rule, field, f"허용하지 않는 레코드 종류 {typ}(NS·SOA 등 금지)", rules["record_types"]))
+            continue
+        if not isinstance(val, str) or not val:
+            out.append(finding(rule, field, "value가 빈 값이거나 문자열이 아님", None))
+            continue
+        if "_" in name and typ != "TXT":
+            out.append(finding(rule, field, "밑줄(_) 이름은 TXT만", None))
+        if IPV4_RE.search(val):
+            out.append(finding(rule, field, "IP 주소는 넣을 수 없음(A는 별칭만)", None))
+        elif SECRET_RE.search(val):
+            out.append(finding(rule, field, "비밀값 형식의 값은 넣을 수 없음", None))
+        elif typ == "A" and val not in rules["alias_targets"]:
+            out.append(finding(rule, field, "A 레코드 값은 정해진 NLB 별칭만", rules["alias_targets"]))
+        elif typ == "CNAME" and not (DNS_HOST_RE.fullmatch(val) and val.endswith(rules["cname_suffix"])):
+            out.append(finding(rule, field, f"CNAME 대상은 {rules['cname_suffix']}로 끝나는 호스트 이름만", None))
+        elif typ == "TXT" and not (len(val) <= 255 and re.fullmatch(r"[ -~]+", val)):
+            out.append(finding(rule, field, "TXT 값은 255자 이하의 출력 가능한 ASCII만", None))
+        if not (isinstance(ttl, int) and not isinstance(ttl, bool) and rules["ttl_min"] <= ttl <= rules["ttl_max"]):
+            out.append(finding(rule, field, f"ttl은 {rules['ttl_min']}~{rules['ttl_max']} 정수", {"minimum": rules["ttl_min"], "maximum": rules["ttl_max"]}))
     return out
 
 

@@ -17,11 +17,12 @@ AI 운영 에이전트([url-shortener-ops-agent](https://github.com/url-shortene
 
 검사는 `pull_request`로 돌되 검사 코드는 **base 쪽(base.sha)**에서 받아 돌리고, PR에서는 카탈로그 값 파일의 내용만 API로 읽는다. PR 코드는 실행하지 않는다.
 첫 값 파일은 `terraform/surface.auto.tfvars.json`(RDS 인스턴스 종류·저장공간)이며, 값 검증은 `terraform/modules/surface`가 한다.
+DNS 레코드 값 파일 `terraform/dns/surface.auto.tfvars.json`(하위 존 `ops.bidservice.store`, 2단계-8-2)은 `terraform/modules/dns_values`가 검증하고, 같은 규칙을 `checks/catalog.py`의 `dns_record_errors`가 먼저 본다. apply 연결은 4단계다(`terraform/dns/README.md`).
 
-시험: `python3 -m unittest discover -s ops/checks/tests`, `terraform -chdir=terraform/modules/surface test`
+시험: `python3 -m unittest discover -s ops/checks/tests`, `terraform -chdir=terraform/modules/surface test`, `terraform -chdir=terraform/modules/dns_values test`, `terraform -chdir=terraform/dns test`
 
 거절 이유는 사람용 요약(step summary)과 함께 **기계가 읽는 annotation**으로도 남긴다: 제목 `ops-finding`(본문 JSON `{rule, field, reason, allowed, check}`), 비용은 `ops-cost`(`{level, delta_usd, …}`).
 에이전트는 hermes-pr App(checks:read)으로 이 annotation을 읽어 값을 고쳐 다시 낸다(설계 G5, 2회까지). 카탈로그의 `reversible: false` 키는 되돌리기 PR을 열지 않는다(설계 R4).
 검사가 끝나면 `ops-notify`(workflow_run, main의 파일)가 `notify_gate.py`로 필수 검사 3개(ops-scope·ops-check·C03)의 완료와 판정을 보고, ops-gate App(ops-exec actions 쓰기만)으로 비공개 ops-exec의 `ops-notify`를 부른다. ops-exec는 같은 Slack 스레드에서 에이전트에게 "이어보기"를 알리고, 에이전트는 판정을 GitHub에서 다시 읽는다(2단계-5). PR 코드는 받지 않는다.
 
-자동 병합(2단계-6): `ops-automerge`(workflow_run + 15분 예약, main의 파일)가 `automerge_gate.py`로 AI App의 값 PR 중 담당자 없는 파일만 바꾸고 검사·비용이 통과한 것을 골라, 대상 브랜치에 두 장치(ops-main·ops-lock, `ops/rulesets/`)가 켜진 것을 확인한 뒤 ops-merge App 토큰으로 head SHA를 지정해 병합한다. 변수 `OPS_AUTOMERGE`(off·lock-test·on)가 off면 아무것도 하지 않는다. 담당자 없는 값 파일은 지금 `ops/surface/prod/open/app.json`(배포 연결은 2단계-8)뿐이다.
+자동 병합(2단계-6): `ops-automerge`(workflow_run + 15분 예약, main의 파일)가 `automerge_gate.py`로 AI App의 값 PR 중 담당자 없는 파일만 바꾸고 검사·비용이 통과한 것을 골라, 대상 브랜치에 두 장치(ops-main·ops-lock, `ops/rulesets/`)가 켜진 것을 확인한 뒤 ops-merge App 토큰으로 head SHA를 지정해 병합한다. 변수 `OPS_AUTOMERGE`(off·lock-test·on)가 off면 아무것도 하지 않는다. 담당자 없는 값 파일은 지금 `ops/surface/prod/open/app.json`(배포 연결은 2단계-8)과 `terraform/dns/surface.auto.tfvars.json`(apply 연결은 4단계)이다.

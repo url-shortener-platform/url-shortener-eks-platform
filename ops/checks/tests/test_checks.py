@@ -150,6 +150,74 @@ class ValuesTest(unittest.TestCase):
         self.assertEqual(res["skipped"], ["README.md"])
 
 
+DNS = "terraform/dns/surface.auto.tfvars.json"
+
+
+class DnsValuesTest(unittest.TestCase):
+    """DNS 레코드 값(설계 결정 2·T3): 하위 존 안의 A 별칭·CNAME·TXT만, NS·SOA·IP·존 밖 이름·비밀값은 거절."""
+
+    def run_eval(self, records, base=None):
+        head = json.dumps({"dns_records": records})
+        return cs.evaluate(CAT, files(DNS), lambda p: head,
+                           lambda p: json.dumps({"dns_records": base or {}}) if p == DNS else None)
+
+    def test_good_records_pass_and_use_dns_root(self):
+        res = self.run_eval({
+            "status": {"type": "A", "value": "traefik-nlb"},
+            "docs": {"type": "CNAME", "value": "api.bidservice.store", "ttl": 600},
+            "_acme-challenge.status": {"type": "TXT", "value": "token-abc_123"},
+        })
+        self.assertEqual(res["findings"], [])
+        self.assertEqual(res["roots"], ["dns"])
+
+    def test_bad_records_fail(self):
+        bad = {
+            "NS 위임": ({"sub": {"type": "NS", "value": "ns-1.awsdns-01.org"}}, "허용하지 않는 레코드 종류"),
+            "SOA": ({"x": {"type": "SOA", "value": "ns-1.awsdns-01.org"}}, "허용하지 않는 레코드 종류"),
+            "IP 직접": ({"status": {"type": "A", "value": "203.0.113.10"}}, "IP 주소"),
+            "TXT 안 IP": ({"t": {"type": "TXT", "value": "allow 10.0.0.1"}}, "IP 주소"),
+            "존 밖 이름": ({"api.bidservice.store.": {"type": "A", "value": "traefik-nlb"}}, "상대 이름"),
+            "대문자 이름": ({"Status": {"type": "A", "value": "traefik-nlb"}}, "상대 이름"),
+            "비밀값": ({"v": {"type": "TXT", "value": "AKIAABCDEFGHIJKLMNOP"}}, "비밀값"),
+            "모르는 별칭": ({"status": {"type": "A", "value": "some-other-lb"}}, "NLB 별칭"),
+            "외부 CNAME": ({"docs": {"type": "CNAME", "value": "evil.example.com"}}, "CNAME 대상"),
+            "밑줄 A": ({"_x": {"type": "A", "value": "traefik-nlb"}}, "밑줄"),
+            "ttl 범위": ({"status": {"type": "A", "value": "traefik-nlb", "ttl": 5}}, "ttl"),
+            "모르는 필드": ({"status": {"type": "A", "value": "traefik-nlb", "weight": 10}}, "필드"),
+        }
+        for label, (records, reason) in bad.items():
+            with self.subTest(label=label):
+                res = self.run_eval(records)
+                self.assertTrue(any(reason in f["reason"] for f in res["findings"]), res["findings"])
+                self.assertTrue(all(f["field"].startswith(DNS + ":dns_records") for f in res["findings"]))
+
+    def test_too_many_and_wrong_shape(self):
+        many = {f"r{i}": {"type": "A", "value": "traefik-nlb"} for i in range(21)}
+        self.assertTrue(any("20개" in f["reason"] for f in self.run_eval(many)["findings"]))
+        res = cs.evaluate(CAT, files(DNS), lambda p: json.dumps({"dns_records": []}), lambda p: None)
+        self.assertTrue(any("object" in f["reason"] for f in res["findings"]))
+
+    def test_current_dns_file_is_valid(self):
+        data = json.loads((c.ROOT / DNS).read_text(encoding="utf-8"))
+        self.assertEqual(c.validate(c.schema_for(CAT, DNS), data), [])
+
+    def test_catalog_matches_terraform_dns_rules(self):
+        tf = (c.ROOT / "terraform/modules/dns_values/variables.tf").read_text(encoding="utf-8")
+        spec = CAT["surfaces"][DNS]["keys"]["dns_records"]
+        self.assertIn(f"length(var.dns_records) <= {spec['max_items']}", tf)
+        self.assertIn("contains([" + ", ".join(f'"{x}"' for x in spec["record_types"]) + "], r.type)", tf)
+        self.assertIn("contains([" + ", ".join(f'"{x}"' for x in spec["alias_targets"]) + "], r.value)", tf)
+        self.assertIn(f'endswith(r.value, "{spec["cname_suffix"]}")', tf)
+        self.assertIn(f"r.ttl >= {spec['ttl_min']} && r.ttl <= {spec['ttl_max']}", tf)
+        for rx in (c.IPV4_RE, c.SECRET_RE):  # 같은 정규식(HCL 문자열은 역슬래시를 두 번 적고, 묶음은 (?: 대신 ( 를 씀)
+            self.assertIn(rx.pattern.replace("(?:", "(").replace("\\", "\\\\"), tf)
+
+    def test_dns_files_are_scoped(self):
+        self.assertEqual(ScopeTest().rules(pr(), files(DNS)), ("app", set()))
+        self.assertIn("S3", ScopeTest().rules(pr(), files("terraform/dns/main.tf"))[1])
+        self.assertIn("S4", ScopeTest().rules(pr(), files("terraform/modules/dns_values/variables.tf"))[1])
+
+
 class PreflightTest(unittest.TestCase):
     def test_repo_preflight_pr_mode_passes(self):
         rows = pf.run("pr", c.ROOT)
