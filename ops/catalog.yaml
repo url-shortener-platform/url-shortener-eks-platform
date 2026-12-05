@@ -40,6 +40,26 @@ surfaces:
         minimum: 2
         maximum: 4
   # owned/(승인 필요)의 값 파일은 배포와 연결하는 단계에서 추가한다(2단계-3 결정 2).
+  # DNS 레코드(설계 결정 2·T3). ops.bidservice.store 하위 존 안의 레코드만 다룬다(상위 존·NS·SOA는 사람만).
+  # 승인 불필요 파일이라 검사를 통과하면 자동 병합된다. apply(apply.yml + dns-apply 화면 승인 클릭)는 4단계에서 연결하고,
+  # 그 전까지는 값만 바뀌고 실제 반영은 없다(apply: none). 규칙은 terraform/modules/dns_values의 변수 검증과 같아야 한다.
+  terraform/dns/surface.auto.tfvars.json:
+    format: json
+    root: dns
+    approval: none
+    apply: none
+    keys:
+      dns_records:
+        action: dns_records
+        description: ops.bidservice.store 하위 존 레코드(상대 이름 → type·value·ttl)
+        type: object
+        records: dns
+        max_items: 20
+        record_types: [A, CNAME, TXT]
+        alias_targets: [traefik-nlb]
+        cname_suffix: .bidservice.store
+        ttl_min: 60
+        ttl_max: 86400
 
 # AI App이 여는 PR의 경로 범위(설계 G1). 사람이 연 PR은 CODEOWNERS 승인으로 다룬다.
 scope:
@@ -53,6 +73,7 @@ scope:
     - ops/checks/**
     - ops/cost/**
     - terraform/modules/surface/**
+    - terraform/modules/dns_values/**
     - cluster-addons/ai-ops/**
     - '**/rbac*.yaml'
   # base별 허용 경로. lock-test는 main과 같게 둔다(결정 5 잠금 시험).

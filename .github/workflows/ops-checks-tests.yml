@@ -6,7 +6,9 @@ on:
     paths:
       - 'ops/**'
       - 'terraform/modules/surface/**'
+      - 'terraform/modules/dns_values/**'
       - 'terraform/surface.auto.tfvars.json'
+      - 'terraform/dns/**'
       - '.github/workflows/ops-*.yml'
       - '.github/CODEOWNERS'
   push:
@@ -14,6 +16,8 @@ on:
     paths:
       - 'ops/**'
       - 'terraform/modules/surface/**'
+      - 'terraform/modules/dns_values/**'
+      - 'terraform/dns/**'
 
 permissions:
   contents: read
@@ -43,3 +47,12 @@ jobs:
         run: |
           terraform init -backend=false -input=false
           terraform test
+      - name: DNS 값 검증 모듈 terraform test(NS·SOA·IP·존 밖 이름·비밀값 등 실패 확인)
+        working-directory: terraform/modules/dns_values
+        run: |
+          terraform init -backend=false -input=false
+          terraform test
+      - name: DNS 레코드 root 가짜 provider 시험과 하위 존 root validate(AWS 접속 없음)
+        run: |
+          (cd terraform/dns && terraform init -backend=false -input=false && terraform validate && terraform test)
+          (cd terraform/dns/zone && terraform init -backend=false -input=false && terraform validate)
