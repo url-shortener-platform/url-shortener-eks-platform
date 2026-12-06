@@ -1,0 +1,146 @@
+name: dev 이미지 등록(GHCR)
+
+# ops-agent 2단계-8-3(a). dev 브랜치의 커밋마다 GHCR에 dev-<커밋 7자리> 이미지 태그를 만든다.
+# minikube의 Argo CD가 dev를 따라가며 $ARGOCD_APP_REVISION_SHORT로 이 태그를 찾는다.
+# 앱 소스(app·Dockerfile·requirements.lock)가 같으면 다시 빌드하지 않고 src-<소스 해시> 이미지에 태그만 붙인다.
+# arm64(맥 minikube)와 amd64(EKS)를 각 아키텍처 러너에서 빌드한 뒤 하나의 이미지 목록으로 합친다.
+# AWS·ECR은 쓰지 않는다(ECR 경로는 6단계).
+on:
+  push:
+    branches:
+      - dev
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 커밋 순서대로 태그를 만든다. 앞선 실행을 취소하지 않는다.
+concurrency:
+  group: dev-image-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/url-shortener-platform/url-shortener-api
+
+jobs:
+  plan:
+    # 수동 실행에서 다른 브랜치를 고르면 아무것도 하지 않는다.
+    if: github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      src: ${{ steps.src.outputs.src }}
+      build: ${{ steps.exists.outputs.build }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: 앱 소스 해시 계산
+        id: src
+        run: |
+          src=$(git rev-parse HEAD:url-shortener/app HEAD:url-shortener/Dockerfile HEAD:url-shortener/requirements.lock \
+            | sha256sum | cut -c1-16)
+          [[ "$src" =~ ^[0-9a-f]{16}$ ]]
+          echo "src=$src" >> "$GITHUB_OUTPUT"
+          echo "앱 소스 해시: $src"
+
+      - name: 같은 소스 이미지가 이미 있는지 확인
+        id: exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SRC: ${{ steps.src.outputs.src }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          if docker buildx imagetools inspect "$IMAGE:src-$SRC" >/dev/null 2>&1; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "이미 있음: src-$SRC (빌드 생략)"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "없음: src-$SRC (빌드)"
+          fi
+
+      - name: 린트 검사 (ruff)
+        if: steps.exists.outputs.build == 'true'
+        working-directory: url-shortener
+        run: |
+          python3 -m pip install --require-hashes --only-binary=:all: -r ../.github/requirements-ci.txt --quiet
+          ruff check app/
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Docker Buildx 설정
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: 아키텍처별 이미지 빌드·등록
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SRC: ${{ needs.plan.outputs.src }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          # source 라벨로 패키지를 이 저장소에 연결한다(저장소 권한을 그대로 따름).
+          docker buildx build url-shortener \
+            --platform "linux/$ARCH" \
+            --provenance=false \
+            --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+            --label "org.opencontainers.image.revision=${{ github.sha }}" \
+            --tag "$IMAGE:src-$SRC-$ARCH" \
+            --push
+
+  tag:
+    needs: [plan, build]
+    # 빌드를 건너뛴 경우(같은 소스)에도 태그는 붙인다.
+    if: always() && needs.plan.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Docker Buildx 설정
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: 두 아키텍처를 합치고 커밋 태그 붙이기
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SRC: ${{ needs.plan.outputs.src }}
+          BUILT: ${{ needs.plan.outputs.build }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          if [[ "$BUILT" == "true" ]]; then
+            docker buildx imagetools create --tag "$IMAGE:src-$SRC" \
+              "$IMAGE:src-$SRC-amd64" "$IMAGE:src-$SRC-arm64"
+          fi
+          short="${GITHUB_SHA::7}"
+          docker buildx imagetools create --tag "$IMAGE:dev-$short" "$IMAGE:src-$SRC"
+
+          # 두 아키텍처가 모두 들어 있는지 확인한다.
+          platforms=$(docker buildx imagetools inspect "$IMAGE:dev-$short" --raw \
+            | python3 -c 'import json,sys; print(" ".join(sorted(m["platform"]["architecture"] for m in json.load(sys.stdin)["manifests"])))')
+          echo "dev-$short → src-$SRC ($platforms)"
+          [[ "$platforms" == "amd64 arm64" ]]
+          {
+            echo "### dev 이미지"
+            echo "- 태그: \`dev-$short\` → \`src-$SRC\`"
+            echo "- 빌드: $BUILT"
+            echo "- 아키텍처: $platforms"
+          } >> "$GITHUB_STEP_SUMMARY"
