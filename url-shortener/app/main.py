@@ -13,6 +13,7 @@ from app.core.metrics import (
     initialize_metric_labels,
 )
 
+# 로그 등급은 INFO로 둔다(요청 값은 로그에 남기지 않는다).
 logging.basicConfig(level=logging.INFO)
 
 
