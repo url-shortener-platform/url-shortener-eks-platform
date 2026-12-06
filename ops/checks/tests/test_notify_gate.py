@@ -61,7 +61,8 @@ class NotifyGateTest(unittest.TestCase):
         ready, out, _ = self.decide(env={**ENV, "HEAD_BRANCH": b}, pulls=({**PR, "head": {"ref": b, "sha": SHA}},))
         self.assertTrue(ready)
         self.assertEqual(out["request_id"], "op-1234abcd")
-        for bad in ("promote/op-1234abcd-aaaaaa", "promote/abc", "promote/op-1234abcd-aaaaaaa/x"):
+        self.assertTrue(ng.PROMOTE_RE.match("sync/op-1234abcd-aaaaaaa"))
+        for bad in ("promote/op-1234abcd-aaaaaa", "sync/op-1234abcd", "promote/abc", "promote/op-1234abcd-aaaaaaa/x"):
             self.assertFalse(ng.PROMOTE_RE.match(bad) or ng.BRANCH_RE.match(bad), bad)
 
     def test_rejects_other_branches_forks_humans_and_stale_sha(self):
