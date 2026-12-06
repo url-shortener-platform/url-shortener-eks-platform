@@ -25,4 +25,6 @@ DNS 레코드 값 파일 `terraform/dns/surface.auto.tfvars.json`(하위 존 `op
 에이전트는 hermes-pr App(checks:read)으로 이 annotation을 읽어 값을 고쳐 다시 낸다(설계 G5, 2회까지). 카탈로그의 `reversible: false` 키는 되돌리기 PR을 열지 않는다(설계 R4).
 검사가 끝나면 `ops-notify`(workflow_run, main의 파일)가 `notify_gate.py`로 필수 검사 3개(ops-scope·ops-check·C03)의 완료와 판정을 보고, ops-gate App(ops-exec actions 쓰기만)으로 비공개 ops-exec의 `ops-notify`를 부른다. ops-exec는 같은 Slack 스레드에서 에이전트에게 "이어보기"를 알리고, 에이전트는 판정을 GitHub에서 다시 읽는다(2단계-5). PR 코드는 받지 않는다.
 
+승격 PR(2단계-8-3 G2): 에이전트가 `promote/op-<요청번호>-<커밋 7자리>` 브랜치를 dev 커밋 그대로 만들어 main으로 연다. `ops-scope` S6는 base가 main인지, head 커밋이 이름의 7자리로 시작하고 dev에 들어 있는지(GitHub compare), 경로가 dev·main 허용 범위 안이고 금지 경로가 아닌지 본다. 검사가 끝나면 값 PR처럼 `ops-notify`가 알리고, 자동 병합(`ops-automerge`)은 `ops/op-` 브랜치만 보므로 승격 PR은 사람이 병합한다.
+
 자동 병합(2단계-6): `ops-automerge`(workflow_run + 15분 예약, main의 파일)가 `automerge_gate.py`로 AI App의 값 PR 중 담당자 없는 파일만 바꾸고 검사·비용이 통과한 것을 골라, 대상 브랜치에 두 장치(ops-main·ops-lock, `ops/rulesets/`)가 켜진 것을 확인한 뒤 ops-merge App 토큰으로 head SHA를 지정해 병합한다. 변수 `OPS_AUTOMERGE`(off·lock-test·on)가 off면 아무것도 하지 않는다. 담당자 없는 값 파일은 지금 `ops/surface/prod/open/app.json`(배포 연결은 2단계-8)과 `terraform/dns/surface.auto.tfvars.json`(apply 연결은 4단계)이다.

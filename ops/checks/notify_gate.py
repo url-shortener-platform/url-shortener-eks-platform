@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ops-notify 판정(ops-agent 설계 G5, 2단계-5). AI App이 연 값 PR의 필수 검사가 모두 끝났는지 보고, 끝났으면 판정을 낸다.
+"""ops-notify 판정(ops-agent 설계 G5, 2단계-5). AI App이 연 값·승격 PR의 필수 검사가 모두 끝났는지 보고, 끝났으면 판정을 낸다.
 
 workflow_run(main의 workflow 파일)으로 돌며 PR 코드는 받지 않는다. 읽는 것은 PR 정보와 check run 결과뿐이다.
 출력(GITHUB_OUTPUT): ready=true|false, request_id, pr, sha, overall(passed|failed|cancelled).
@@ -21,7 +21,8 @@ import catalog as c  # noqa: E402
 import gh  # noqa: E402
 
 REQUIRED = ("ops-scope", "ops-check", "C03 Main PR Gate")  # dev·main 룰셋의 필수 검사와 같다
-BRANCH_RE = re.compile(r"^ops/(op-[0-9a-f]{8})-\d{1,12}$")
+BRANCH_RE = re.compile(r"^ops/(op-[0-9a-f]{8})-\d{1,12}$")         # 값·되돌리기 PR(자동 병합 판정도 이 형식만 본다)
+PROMOTE_RE = re.compile(r"^promote/(op-[0-9a-f]{8})-[0-9a-f]{7}$")  # 승격 PR(2단계-8-3). 알림만, 자동 병합 대상 아님
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 OK_CONCLUSIONS = ("success", "neutral", "skipped")
 
@@ -53,7 +54,7 @@ def judge(check_runs: List[Dict[str, Any]]) -> Optional[str]:
 def decide(env: Dict[str, str], repo: str, get=gh.get, app_logins: Optional[List[str]] = None) -> Tuple[bool, Dict[str, str], str]:
     """(ready, 출력, 이유)."""
     branch, sha, head_repo = env.get("HEAD_BRANCH", ""), env.get("HEAD_SHA", ""), env.get("HEAD_REPO", "")
-    m = BRANCH_RE.match(branch)
+    m = BRANCH_RE.match(branch) or PROMOTE_RE.match(branch)
     if not m or not SHA_RE.match(sha):
         return False, {}, "AI 값 PR 브랜치·커밋 형식이 아님"
     if head_repo != repo:
