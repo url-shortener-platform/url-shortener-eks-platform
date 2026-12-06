@@ -38,6 +38,17 @@ def pr_files(repo: str, number: int) -> List[Dict[str, Any]]:
         page += 1
 
 
+def contains(repo: str, branch: str, sha: str) -> bool:
+    """branch가 sha 커밋을 포함하는지(sha가 branch의 조상이거나 같음). compare base...head에서 head=branch가 앞서거나 같으면 참."""
+    if not (len(sha) == 40 and all(ch in "0123456789abcdef" for ch in sha)):
+        return False
+    try:
+        d = get(f"/repos/{repo}/compare/{sha}...{urllib.parse.quote(branch)}")
+    except urllib.error.HTTPError:
+        return False
+    return isinstance(d, dict) and d.get("status") in ("ahead", "identical")
+
+
 def file_at(repo: str, path: str, ref: str, limit: int = 200_000) -> Optional[str]:
     """ref 시점의 파일 내용. 없으면 None. 큰 파일은 거절한다(값 파일만 읽음)."""
     try:
