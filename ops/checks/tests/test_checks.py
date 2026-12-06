@@ -25,8 +25,9 @@ APP = "url-shortener-hermes-pr[bot]"
 REPO = {"full_name": "url-shortener-platform/url-shortener-eks-platform"}
 
 
-def pr(login=APP, base="main", head="ops/req-1", head_repo=REPO):
-    return {"user": {"login": login}, "base": {"ref": base, "repo": REPO}, "head": {"ref": head, "repo": head_repo}}
+def pr(login=APP, base="main", head="ops/req-1", head_repo=REPO, sha="0" * 40):
+    return {"user": {"login": login}, "base": {"ref": base, "repo": REPO},
+            "head": {"ref": head, "repo": head_repo, "sha": sha}}
 
 
 def files(*names, status="modified"):
@@ -104,12 +105,54 @@ class ScopeTest(unittest.TestCase):
     def test_mixed_delete_promote_and_fork(self):
         self.assertIn("S3", self.rules(pr(), files(TF, "url-shortener/app/main.py"))[1])
         self.assertIn("S5", self.rules(pr(), files(TF, status="removed"))[1])
-        self.assertIn("S6", self.rules(pr(head="promote/abc"), files(TF))[1])
+        self.assertIn("S6", self.rules(pr(head="promote/abc"), files(TF))[1])   # 이름 형식이 틀린 승격 PR
         self.assertIn("S1", self.rules(pr(head_repo={"full_name": "evil/fork"}), files(TF))[1])
 
     def test_dev_allows_app_code_but_not_checks(self):
         self.assertEqual(self.rules(pr(base="dev"), files("url-shortener/app/main.py"))[1], set())
         self.assertIn("S4", self.rules(pr(base="dev"), files("terraform/modules/surface/variables.tf"))[1])
+
+    def test_promotion_pr_from_dev_commit(self):
+        """S6(2단계-8-3): dev에 있는 커밋을 main으로 올리는 승격 PR만 통과한다."""
+        sha = "221fa01" + "a" * 33
+        ok = pr(head="promote/op-0123abcd-221fa01", sha=sha)
+        app = files("url-shortener/app/main.py", "url-shortener/url-shortener-chart/values.yaml", TF)
+        self.assertEqual(sc.judge(CAT, ok, app, on_dev=True), ("app", []))
+        cases = [
+            (ok, app, False, "S6", "head.sha"),                                            # dev에 없는 커밋
+            (ok, app, None, "S6", "head.sha"),                                             # dev 확인 못 함
+            (pr(head="promote/op-0123abcd-221fa01", sha="b" * 40), app, True, "S6", "head"),  # 이름과 head 커밋이 다름
+            (pr(base="dev", head="promote/op-0123abcd-221fa01", sha=sha), app, True, "S6", "base"),
+            (ok, files(".github/workflows/ci-cd.yml"), True, "S4", ".github/workflows/ci-cd.yml"),
+            (ok, files("ops/checks/scope.py"), True, "S4", "ops/checks/scope.py"),
+            (ok, files("docs/x.md"), True, "S3", "docs/x.md"),                             # dev·main 허용 밖
+            (ok, files(TF, status="removed"), True, "S5", TF),                             # 값 파일 삭제는 그대로 금지
+        ]
+        for p, f, on_dev, rule, field in cases:
+            with self.subTest(head=p["head"]["ref"], base=p["base"]["ref"], f=f[0]["filename"], on_dev=on_dev):
+                _, out = sc.judge(CAT, p, f, on_dev=on_dev)
+                self.assertIn((rule, field), {(x["rule"], x["field"]) for x in out})
+        # 앱 코드 파일 삭제는 승격에서 허용(값 파일이 아님)
+        self.assertEqual(sc.judge(CAT, ok, files("url-shortener/app/old.py", status="removed"), on_dev=True), ("app", []))
+        # 승격 이름이 아닌 AI PR이 main에 앱 코드를 넣으면 그대로 S3
+        self.assertIn("S3", self.rules(pr(), files("url-shortener/app/main.py"))[1])
+
+    def test_dev_sync_pr_from_main_commit(self):
+        """S7(2단계-8-3): main에 있는 커밋을 그대로 dev에 맞추는 PR만 통과한다. 경로는 보지 않는다(이미 main 검토를 거침)."""
+        sha = "0eb439d" + "c" * 33
+        ok = pr(base="dev", head="sync/op-0123abcd-0eb439d", sha=sha)
+        f = files(".github/workflows/ops-notify.yml", "ops/checks/scope.py", TF)
+        self.assertEqual(sc.judge(CAT, ok, f, on_main=True), ("app", []))
+        cases = [
+            (ok, False, "head.sha"), (ok, None, "head.sha"),
+            (pr(base="main", head="sync/op-0123abcd-0eb439d", sha=sha), True, "base"),
+            (pr(base="dev", head="sync/op-0123abcd-0eb439d", sha="d" * 40), True, "head"),
+            (pr(base="dev", head="sync/x", sha=sha), True, "head"),
+        ]
+        for p, on_main, field in cases:
+            with self.subTest(head=p["head"]["ref"], base=p["base"]["ref"], on_main=on_main):
+                _, out = sc.judge(CAT, p, f, on_main=on_main)
+                self.assertIn(("S7", field), {(x["rule"], x["field"]) for x in out})
 
     def test_human_pr_is_not_scoped(self):
         self.assertEqual(self.rules(pr(login="joungGo"), files(".github/workflows/x.yml")), ("human", set()))

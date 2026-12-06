@@ -1,6 +1,6 @@
 name: ops-notify
 
-# AI App이 연 값 PR의 필수 검사(ops-scope·ops-check·C03)가 모두 끝나면 ops-exec의 ops-notify를 부른다(ops-agent 설계 G5, 2단계-5).
+# AI App이 연 값·승격 PR의 필수 검사(ops-scope·ops-check·C03)가 모두 끝나면 ops-exec의 ops-notify를 부른다(ops-agent 설계 G5, 2단계-5).
 # ops-exec는 요청 상태 Issue를 확인하고 같은 Slack 스레드에서 에이전트에게 "이어보기"를 알린다. 판정은 에이전트가 GitHub에서 다시 읽는다.
 # workflow_run은 main의 이 파일로 돈다. PR 코드는 받지 않고(main 체크아웃), PR 정보·check run만 API로 읽는다.
 # ops-gate App(ops-exec actions 쓰기) 키는 이 저장소 secret OPS_GATE_PRIVATE_KEY, client ID는 변수 OPS_GATE_CLIENT_ID.
@@ -22,7 +22,9 @@ jobs:
   notify:
     if: >-
       github.event.workflow_run.event == 'pull_request' &&
-      startsWith(github.event.workflow_run.head_branch, 'ops/op-') &&
+      (startsWith(github.event.workflow_run.head_branch, 'ops/op-') ||
+       startsWith(github.event.workflow_run.head_branch, 'promote/op-') ||
+       startsWith(github.event.workflow_run.head_branch, 'sync/op-')) &&
       github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 5
