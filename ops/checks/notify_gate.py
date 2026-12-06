@@ -22,7 +22,7 @@ import gh  # noqa: E402
 
 REQUIRED = ("ops-scope", "ops-check", "C03 Main PR Gate")  # dev·main 룰셋의 필수 검사와 같다
 BRANCH_RE = re.compile(r"^ops/(op-[0-9a-f]{8})-\d{1,12}$")         # 값·되돌리기 PR(자동 병합 판정도 이 형식만 본다)
-PROMOTE_RE = re.compile(r"^promote/(op-[0-9a-f]{8})-[0-9a-f]{7}$")  # 승격 PR(2단계-8-3). 알림만, 자동 병합 대상 아님
+PROMOTE_RE = re.compile(r"^(?:promote|sync)/(op-[0-9a-f]{8})-[0-9a-f]{7}$")  # 승격·dev 맞추기 PR(2단계-8-3). 알림만, 자동 병합 대상 아님
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 OK_CONCLUSIONS = ("success", "neutral", "skipped")
 

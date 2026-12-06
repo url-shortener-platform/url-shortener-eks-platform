@@ -27,4 +27,6 @@ DNS 레코드 값 파일 `terraform/dns/surface.auto.tfvars.json`(하위 존 `op
 
 승격 PR(2단계-8-3 G2): 에이전트가 `promote/op-<요청번호>-<커밋 7자리>` 브랜치를 dev 커밋 그대로 만들어 main으로 연다. `ops-scope` S6는 base가 main인지, head 커밋이 이름의 7자리로 시작하고 dev에 들어 있는지(GitHub compare), 경로가 dev·main 허용 범위 안이고 금지 경로가 아닌지 본다. 검사가 끝나면 값 PR처럼 `ops-notify`가 알리고, 자동 병합(`ops-automerge`)은 `ops/op-` 브랜치만 보므로 승격 PR은 사람이 병합한다.
 
+dev 맞추기 PR(S7): main은 최신 main을 포함한 PR만 병합하므로(ops-lock 최신 요구), dev 배포 커밋에 main이 없으면 에이전트가 먼저 `sync/op-<요청번호>-<main 커밋 7자리>` 브랜치를 main 커밋 그대로 만들어 dev로 PR을 연다. S7은 base가 dev인지, head 커밋이 이름과 같고 main에 들어 있는지만 본다. 사람이 "Create a merge commit"으로 병합하고, 배포가 Healthy가 되면 다시 승격을 요청한다.
+
 자동 병합(2단계-6): `ops-automerge`(workflow_run + 15분 예약, main의 파일)가 `automerge_gate.py`로 AI App의 값 PR 중 담당자 없는 파일만 바꾸고 검사·비용이 통과한 것을 골라, 대상 브랜치에 두 장치(ops-main·ops-lock, `ops/rulesets/`)가 켜진 것을 확인한 뒤 ops-merge App 토큰으로 head SHA를 지정해 병합한다. 변수 `OPS_AUTOMERGE`(off·lock-test·on)가 off면 아무것도 하지 않는다. 담당자 없는 값 파일은 지금 `ops/surface/prod/open/app.json`(배포 연결은 2단계-8)과 `terraform/dns/surface.auto.tfvars.json`(apply 연결은 4단계)이다.

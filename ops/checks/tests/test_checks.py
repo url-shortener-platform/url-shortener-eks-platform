@@ -137,6 +137,23 @@ class ScopeTest(unittest.TestCase):
         # 승격 이름이 아닌 AI PR이 main에 앱 코드를 넣으면 그대로 S3
         self.assertIn("S3", self.rules(pr(), files("url-shortener/app/main.py"))[1])
 
+    def test_dev_sync_pr_from_main_commit(self):
+        """S7(2단계-8-3): main에 있는 커밋을 그대로 dev에 맞추는 PR만 통과한다. 경로는 보지 않는다(이미 main 검토를 거침)."""
+        sha = "0eb439d" + "c" * 33
+        ok = pr(base="dev", head="sync/op-0123abcd-0eb439d", sha=sha)
+        f = files(".github/workflows/ops-notify.yml", "ops/checks/scope.py", TF)
+        self.assertEqual(sc.judge(CAT, ok, f, on_main=True), ("app", []))
+        cases = [
+            (ok, False, "head.sha"), (ok, None, "head.sha"),
+            (pr(base="main", head="sync/op-0123abcd-0eb439d", sha=sha), True, "base"),
+            (pr(base="dev", head="sync/op-0123abcd-0eb439d", sha="d" * 40), True, "head"),
+            (pr(base="dev", head="sync/x", sha=sha), True, "head"),
+        ]
+        for p, on_main, field in cases:
+            with self.subTest(head=p["head"]["ref"], base=p["base"]["ref"], on_main=on_main):
+                _, out = sc.judge(CAT, p, f, on_main=on_main)
+                self.assertIn(("S7", field), {(x["rule"], x["field"]) for x in out})
+
     def test_human_pr_is_not_scoped(self):
         self.assertEqual(self.rules(pr(login="joungGo"), files(".github/workflows/x.yml")), ("human", set()))
 
