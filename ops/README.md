@@ -25,6 +25,8 @@ DNS 레코드 값 파일 `terraform/dns/surface.auto.tfvars.json`(하위 존 `op
 에이전트는 hermes-pr App(checks:read)으로 이 annotation을 읽어 값을 고쳐 다시 낸다(설계 G5, 2회까지). 카탈로그의 `reversible: false` 키는 되돌리기 PR을 열지 않는다(설계 R4).
 검사가 끝나면 `ops-notify`(workflow_run, main의 파일)가 `notify_gate.py`로 필수 검사 3개(ops-scope·ops-check·C03)의 완료와 판정을 보고, ops-gate App(ops-exec actions 쓰기만)으로 비공개 ops-exec의 `ops-notify`를 부른다. ops-exec는 같은 Slack 스레드에서 에이전트에게 "이어보기"를 알리고, 에이전트는 판정을 GitHub에서 다시 읽는다(2단계-5). PR 코드는 받지 않는다.
 
+앱 알람 기준값(2단계-8-4, 설계 P4): `url-shortener/url-shortener-chart/ops-alerts.json`의 기준값·지속 시간 10개를 `templates/prometheusrule.yaml`이 `.Files.Get`으로 읽는다(키가 없으면 렌더 실패). 알람 룰은 자동 조치의 계기라 소유자 승인 PR로만 바꾸고(자동 병합 대상 아님), 규칙 식·끄기·심각도·`ai_ops` 이름표·Watchdog은 템플릿에만 있어 값 PR로는 못 바꾼다. main에 병합된 값은 dev 맞추기 PR(S7)로 dev에 들어가야 minikube Argo CD가 반영한다.
+
 승격 PR(2단계-8-3 G2): 에이전트가 `promote/op-<요청번호>-<커밋 7자리>` 브랜치를 dev 커밋 그대로 만들어 main으로 연다. `ops-scope` S6는 base가 main인지, head 커밋이 이름의 7자리로 시작하고 dev에 들어 있는지(GitHub compare), 경로가 dev·main 허용 범위 안이고 금지 경로가 아닌지 본다. 검사가 끝나면 값 PR처럼 `ops-notify`가 알리고, 자동 병합(`ops-automerge`)은 `ops/op-` 브랜치만 보므로 승격 PR은 사람이 병합한다.
 
 dev 맞추기 PR(S7): main은 최신 main을 포함한 PR만 병합하므로(ops-lock 최신 요구), dev 배포 커밋에 main이 없으면 에이전트가 먼저 `sync/op-<요청번호>-<main 커밋 7자리>` 브랜치를 main 커밋 그대로 만들어 dev로 PR을 연다. S7은 base가 dev인지, head 커밋이 이름과 같고 main에 들어 있는지만 본다. 사람이 "Create a merge commit"으로 병합하고, 배포가 Healthy가 되면 다시 승격을 요청한다.

@@ -261,6 +261,61 @@ class DnsValuesTest(unittest.TestCase):
         self.assertIn("S4", ScopeTest().rules(pr(), files("terraform/modules/dns_values/variables.tf"))[1])
 
 
+ALERTS = "url-shortener/url-shortener-chart/ops-alerts.json"
+ALERT_TPL = "url-shortener/url-shortener-chart/templates/prometheusrule.yaml"
+
+
+class AlertValuesTest(unittest.TestCase):
+    """앱 알람 기준값(설계 P4, 2단계-8-4): 기준값·지속 시간만 범위 안에서 바꾸고, 규칙 식·끄기·새 키는 거절."""
+
+    def current(self):
+        return json.loads((c.ROOT / ALERTS).read_text(encoding="utf-8"))
+
+    def run_eval(self, data):
+        return cs.evaluate(CAT, files(ALERTS), lambda p: json.dumps(data),
+                           lambda p: json.dumps(self.current()) if p == ALERTS else None)
+
+    def test_current_file_is_valid_and_needs_owner(self):
+        self.assertEqual(c.validate(c.schema_for(CAT, ALERTS), self.current()), [])
+        self.assertEqual(CAT["surfaces"][ALERTS]["approval"], "owner")
+
+    def test_good_change_passes_without_terraform(self):
+        res = self.run_eval(dict(self.current(), high_error_rate_ratio=0.03, api_p95_for="5m"))
+        self.assertEqual(res["findings"], [])
+        self.assertEqual(res["roots"], [])
+
+    def test_bad_changes_fail(self):
+        cur = self.current()
+        drop = dict(cur)
+        del drop["db_p99_for"]
+        bad = {
+            "기준 너무 느슨": (dict(cur, high_error_rate_ratio=0.5), "보다 큼"),
+            "기준 너무 빡빡": (dict(cur, api_p95_seconds=0.1), "보다 작음"),
+            "지속 시간 목록 밖": (dict(cur, high_error_rate_for="30s"), "허용 목록"),
+            "숫자를 문자열로": (dict(cur, db_p99_seconds="0.5"), "형식"),
+            "규칙 끄기 키": (dict(cur, enabled=False), "카탈로그에 없는 키"),
+            "Watchdog 키": (dict(cur, watchdog_enabled=False), "카탈로그에 없는 키"),
+            "키 삭제": (drop, "필수 키"),
+        }
+        for label, (data, reason) in bad.items():
+            with self.subTest(label=label):
+                res = self.run_eval(data)
+                self.assertTrue(any(reason in f["reason"] for f in res["findings"]), res["findings"])
+
+    def test_template_reads_every_catalog_key(self):
+        keys = set(CAT["surfaces"][ALERTS]["keys"])
+        self.assertEqual(set(self.current()), keys)
+        tpl = (c.ROOT / ALERT_TPL).read_text(encoding="utf-8")
+        for k in sorted(keys):
+            with self.subTest(key=k):
+                self.assertIn("{{ $a.%s }}" % k, tpl)   # 템플릿이 값을 쓴다
+                self.assertIn('"%s"' % k, tpl)         # 없으면 렌더 실패(fail) 목록에 있다
+
+    def test_alert_values_are_scoped_to_main(self):
+        self.assertEqual(ScopeTest().rules(pr(), files(ALERTS)), ("app", set()))
+        self.assertIn("S3", ScopeTest().rules(pr(), files(ALERTS, ALERT_TPL))[1])   # main에서 규칙 식은 못 바꿈
+
+
 class PreflightTest(unittest.TestCase):
     def test_repo_preflight_pr_mode_passes(self):
         rows = pf.run("pr", c.ROOT)
