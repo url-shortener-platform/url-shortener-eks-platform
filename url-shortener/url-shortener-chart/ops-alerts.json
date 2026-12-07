@@ -1,5 +1,5 @@
 {
-  "high_error_rate_ratio": 0.05,
+  "high_error_rate_ratio": 0.03,
   "high_error_rate_for": "2m",
   "cache_hit_rate_min": 0.5,
   "cache_hit_rate_for": "5m",
