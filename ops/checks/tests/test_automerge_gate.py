@@ -151,8 +151,10 @@ class AutomergeGateTest(unittest.TestCase):
     def test_open_surface_is_codeowner_free_and_valid(self):
         cat = c.load()
         self.assertEqual(cat["surfaces"][OPEN_FILE]["approval"], "none")
-        self.assertEqual(ag.owned_files(list(cat["surfaces"]), CODEOWNERS), [OWNED_FILE],
-                         "카탈로그 approval과 CODEOWNERS 담당자가 맞아야 한다")
+        owner = [s for s, spec in cat["surfaces"].items() if spec.get("approval") != "none"]
+        self.assertIn(OWNED_FILE, owner)
+        self.assertEqual(ag.owned_files(list(cat["surfaces"]), CODEOWNERS), owner,
+                         "카탈로그 approval과 CODEOWNERS 담당자가 맞아야 한다(owner 값 파일은 담당자 있음, none은 없음)")
         data = json.loads((c.ROOT / OPEN_FILE).read_text(encoding="utf-8"))
         self.assertEqual(c.validate(c.schema_for(cat, OPEN_FILE), data), [])
 

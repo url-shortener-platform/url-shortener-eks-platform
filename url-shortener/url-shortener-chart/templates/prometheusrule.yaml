@@ -1,4 +1,10 @@
 {{- if .Values.serviceMonitor.enabled }}
+{{- /* 알람 기준값·지속 시간은 차트 안 ops-alerts.json에서 읽는다(ops-agent 설계 P4).
+       값 범위와 승인 방식은 ops/catalog.yaml의 이 파일 surface가 정하고, 규칙 식·심각도·이름표는 이 템플릿에만 있다. */}}
+{{- $a := .Files.Get "ops-alerts.json" | fromJson }}
+{{- range $k := list "high_error_rate_ratio" "high_error_rate_for" "cache_hit_rate_min" "cache_hit_rate_for" "cache_error_ratio" "cache_error_for" "db_p99_seconds" "db_p99_for" "api_p95_seconds" "api_p95_for" }}
+{{- if not (hasKey $a $k) }}{{ fail (printf "ops-alerts.json에 %s 없음" $k) }}{{ end }}
+{{- end }}
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
@@ -28,20 +34,20 @@ spec:
                 service={{ printf "%s-svc" .Release.Name | quote }},
                 path!~"/healthz|/readyz"
               }[5m])), 0.001)
-            ) > 0.05
+            ) > {{ $a.high_error_rate_ratio }}
             and
             sum(rate(http_request_total{
               namespace={{ .Release.Namespace | quote }},
               service={{ printf "%s-svc" .Release.Name | quote }},
               path!~"/healthz|/readyz"
             }[5m])) > 1
-          for: 2m    # 2분 동안 지속될 때만 알림 발송
+          for: {{ $a.high_error_rate_for }}    # 이 시간 동안 지속될 때만 알림 발송
           labels:
             {{- include "url-shortener.aiOpsLabels" . | nindent 12 }}
             severity: warning
           annotations:
             summary: "높은 에러율 감지 ({{` {{ $value | humanizePercentage }}`}})"
-            description: "5xx 에러율이 5%를 초과했습니다. 최근 5분 평균: {{` {{ $value | humanizePercentage }}`}}"
+            description: "5xx 에러율이 기준(비율 {{ $a.high_error_rate_ratio }})을 넘었습니다. 최근 5분 평균: {{` {{ $value | humanizePercentage }}`}}"
 
         # ── 캐시 히트율 저하 ─────────────────────────────────
         - alert: CacheHitRateLow
@@ -61,7 +67,7 @@ spec:
                   service={{ printf "%s-svc" .Release.Name | quote }}}[5m])) or vector(0)),
                 0.001
               )
-            ) < 0.5
+            ) < {{ $a.cache_hit_rate_min }}
             and
             (
               (sum(rate(cache_hit_total{
@@ -72,13 +78,13 @@ spec:
                 namespace={{ .Release.Namespace | quote }},
                 service={{ printf "%s-svc" .Release.Name | quote }}}[5m])) or vector(0))
             ) > 1
-          for: 5m
+          for: {{ $a.cache_hit_rate_for }}
           labels:
             {{- include "url-shortener.aiOpsLabels" . | nindent 12 }}
             severity: warning
           annotations:
             summary: "캐시 히트율 저하 ({{` {{ $value | humanizePercentage }}`}})"
-            description: "캐시 히트율이 50% 미만입니다. Redis 상태 및 TTL 설정을 확인하세요."
+            description: "캐시 히트율이 기준(비율 {{ $a.cache_hit_rate_min }}) 미만입니다. Redis 상태 및 TTL 설정을 확인하세요."
 
         # ── Redis 캐시 접근 오류/사용 불가 ─────────────────────
         - alert: CacheOperationErrorHigh
@@ -93,18 +99,18 @@ spec:
               clamp_min(sum(rate(cache_operation_total{
                 namespace={{ .Release.Namespace | quote }},
                 service={{ printf "%s-svc" .Release.Name | quote }}}[5m])), 0.001)
-            ) > 0.05
+            ) > {{ $a.cache_error_ratio }}
             and
             sum(rate(cache_operation_total{
               namespace={{ .Release.Namespace | quote }},
               service={{ printf "%s-svc" .Release.Name | quote }}}[5m])) > 1
-          for: 2m
+          for: {{ $a.cache_error_for }}
           labels:
             {{- include "url-shortener.aiOpsLabels" . | nindent 12 }}
             severity: warning
           annotations:
             summary: "Redis 캐시 접근 오류 증가 ({{` {{ $value | humanizePercentage }}`}})"
-            description: "캐시 요청 중 Redis 오류 또는 사용 불가 비율이 5%를 초과했습니다."
+            description: "캐시 요청 중 Redis 오류 또는 사용 불가 비율이 기준(비율 {{ $a.cache_error_ratio }})을 넘었습니다."
 
         # ── DB 쿼리 지연 ─────────────────────────────────────
         - alert: DBQueryLatencyHigh
@@ -114,19 +120,19 @@ spec:
                 sum(rate(db_query_latency_seconds_bucket{
                   namespace={{ .Release.Namespace | quote }},
                   service={{ printf "%s-svc" .Release.Name | quote }}}[5m])) by (le, operation)
-              ) > 0.5
+              ) > {{ $a.db_p99_seconds }}
             )
             and on (operation)
             sum(rate(db_query_latency_seconds_count{
               namespace={{ .Release.Namespace | quote }},
               service={{ printf "%s-svc" .Release.Name | quote }}}[5m])) by (operation) > 1
-          for: 3m
+          for: {{ $a.db_p99_for }}
           labels:
             {{- include "url-shortener.aiOpsLabels" . | nindent 12 }}
             severity: critical
           annotations:
             summary: "DB 쿼리 P99 레이턴시 높음 ({{` {{ $value }}`}}s)"
-            description: "operation={{` {{ $labels.operation }}`}}의 P99 레이턴시가 500ms를 초과했습니다."
+            description: "operation={{` {{ $labels.operation }}`}}의 P99 레이턴시가 기준 {{ $a.db_p99_seconds }}초를 넘었습니다."
 
         # ── 사용자 관점 API 응답 지연 ───────────────────────────
         - alert: APIRequestLatencyHigh
@@ -139,7 +145,7 @@ spec:
                   route!~"/healthz|/readyz"
                 }[5m]))
                 by (le, route)
-              ) > 1
+              ) > {{ $a.api_p95_seconds }}
             )
             and on (route)
             sum(rate(http_request_duration_seconds_count{
@@ -148,13 +154,13 @@ spec:
               route!~"/healthz|/readyz"
             }[5m]))
             by (route) > 1
-          for: 3m
+          for: {{ $a.api_p95_for }}
           labels:
             {{- include "url-shortener.aiOpsLabels" . | nindent 12 }}
             severity: warning
           annotations:
             summary: "API P95 응답 지연 ({{` {{ $value }}`}}s)"
-            description: "route={{` {{ $labels.route }}`}}의 P95 응답시간이 1초를 초과했습니다."
+            description: "route={{` {{ $labels.route }}`}}의 P95 응답시간이 기준 {{ $a.api_p95_seconds }}초를 넘었습니다."
 
         # Watchdog (DeadManSwitch) — Prometheus 자체 정상 동작 확인용
         # 항상 발화하는 알림 → AlertManager → 외부 모니터링 시스템에 heartbeat 전송

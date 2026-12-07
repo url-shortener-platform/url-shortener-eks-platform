@@ -39,6 +39,69 @@ surfaces:
         type: integer
         minimum: 2
         maximum: 4
+  # 앱 알람 기준값(설계 P4, 2단계-8-4). 알람 룰은 자동 조치의 계기라 소유자 승인 PR로만 바꾼다(CODEOWNERS 기본 줄).
+  # 기준값·지속 시간만 바꾼다. 규칙 식·삭제·심각도·ai_ops 이름표·Watchdog은 templates/prometheusrule.yaml에만 있어 이 경로로 못 바꾼다.
+  # 병합 뒤 main→dev 맞추기 PR(S7)로 dev에 들어가면 minikube Argo CD가 반영한다. EKS 반영은 6단계.
+  url-shortener/url-shortener-chart/ops-alerts.json:
+    format: json
+    approval: owner
+    apply: sync
+    keys:
+      high_error_rate_ratio:
+        action: alert_threshold
+        description: HighErrorRate 5xx 비율 기준(0~1)
+        type: number
+        minimum: 0.01
+        maximum: 0.2
+      high_error_rate_for:
+        action: alert_threshold
+        description: HighErrorRate 지속 시간
+        type: string
+        enum: [1m, 2m, 3m, 5m, 10m]
+      cache_hit_rate_min:
+        action: alert_threshold
+        description: CacheHitRateLow 히트율 하한(0~1)
+        type: number
+        minimum: 0.2
+        maximum: 0.9
+      cache_hit_rate_for:
+        action: alert_threshold
+        description: CacheHitRateLow 지속 시간
+        type: string
+        enum: [1m, 2m, 3m, 5m, 10m]
+      cache_error_ratio:
+        action: alert_threshold
+        description: CacheOperationErrorHigh Redis 오류 비율 기준(0~1)
+        type: number
+        minimum: 0.01
+        maximum: 0.2
+      cache_error_for:
+        action: alert_threshold
+        description: CacheOperationErrorHigh 지속 시간
+        type: string
+        enum: [1m, 2m, 3m, 5m, 10m]
+      db_p99_seconds:
+        action: alert_threshold
+        description: DBQueryLatencyHigh P99 기준(초)
+        type: number
+        minimum: 0.1
+        maximum: 2.0
+      db_p99_for:
+        action: alert_threshold
+        description: DBQueryLatencyHigh 지속 시간
+        type: string
+        enum: [1m, 2m, 3m, 5m, 10m]
+      api_p95_seconds:
+        action: alert_threshold
+        description: APIRequestLatencyHigh P95 기준(초)
+        type: number
+        minimum: 0.3
+        maximum: 3.0
+      api_p95_for:
+        action: alert_threshold
+        description: APIRequestLatencyHigh 지속 시간
+        type: string
+        enum: [1m, 2m, 3m, 5m, 10m]
   # owned/(승인 필요)의 값 파일은 배포와 연결하는 단계에서 추가한다(2단계-3 결정 2).
   # DNS 레코드(설계 결정 2·T3). ops.bidservice.store 하위 존 안의 레코드만 다룬다(상위 존·NS·SOA는 사람만).
   # 승인 불필요 파일이라 검사를 통과하면 자동 병합된다. apply(apply.yml + dns-apply 화면 승인 클릭)는 4단계에서 연결하고,
@@ -80,12 +143,14 @@ scope:
   allowed:
     main:
       - terraform/surface.auto.tfvars.json
+      - url-shortener/url-shortener-chart/ops-alerts.json
       - terraform/dns/surface.auto.tfvars.json
       - terraform/access/surface.auto.tfvars.json
       - ops/surface/prod/**
       - ops/requests/**
     lock-test:
       - terraform/surface.auto.tfvars.json
+      - url-shortener/url-shortener-chart/ops-alerts.json
       - terraform/dns/surface.auto.tfvars.json
       - terraform/access/surface.auto.tfvars.json
       - ops/surface/prod/**
