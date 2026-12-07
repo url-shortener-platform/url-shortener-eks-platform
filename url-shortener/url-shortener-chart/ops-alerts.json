@@ -1,0 +1,12 @@
+{
+  "high_error_rate_ratio": 0.05,
+  "high_error_rate_for": "2m",
+  "cache_hit_rate_min": 0.5,
+  "cache_hit_rate_for": "5m",
+  "cache_error_ratio": 0.05,
+  "cache_error_for": "2m",
+  "db_p99_seconds": 0.5,
+  "db_p99_for": "3m",
+  "api_p95_seconds": 1,
+  "api_p95_for": "3m"
+}
