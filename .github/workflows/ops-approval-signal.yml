@@ -1,0 +1,20 @@
+name: ops-approval-signal
+
+# 본인 승인 필수 검사(ops-approval, 2단계-8-6)를 다시 판정하라는 신호. 권한·비밀 없이 끝나기만 한다.
+# PR 이벤트의 workflow는 PR 쪽 파일로 돌 수 있어서 여기서는 아무것도 하지 않는다.
+# 실제 호출은 이 workflow가 끝난 뒤 main의 ops-approval-notify(workflow_run)가 ops-gate App으로 한다.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+
+permissions: {}
+
+jobs:
+  signal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: 신호
+        run: echo "PR 변경 또는 리뷰 → ops-approval 다시 판정"
