@@ -1,0 +1,63 @@
+name: ops-approval-notify
+
+# 본인 승인 필수 검사(ops-approval, 2단계-8-6, 설계 결정 2)를 비공개 ops-exec에 맡긴다.
+# ops-approval-signal(PR 변경·리뷰)이 끝나면 workflow_run으로 main의 이 파일이 돈다. PR 코드는 받지 않는다(체크아웃 없음).
+# 넘기는 것은 PR 번호뿐이다. ops-exec가 PR·리뷰·CODEOWNERS·요청 상태·대응표를 다시 읽어 판정하고,
+# ops-approval App(플랫폼 statuses 쓰기만, 키는 ops-exec에만)으로 head 커밋에 상태를 쓴다.
+# ops-gate App(ops-exec actions 쓰기) 키는 이 저장소 secret OPS_GATE_PRIVATE_KEY, client ID는 변수 OPS_GATE_CLIENT_ID.
+# 다른 저장소(fork)의 PR은 부르지 않는다. 놓친 호출은 ops-exec의 ops-sweep이 열린 PR을 다시 판정해 회수한다.
+on:
+  workflow_run:
+    workflows: ["ops-approval-signal"]
+    types: [completed]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  notify:
+    if: github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: PR 번호 찾기
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          PRS: ${{ toJSON(github.event.workflow_run.pull_requests) }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          nums=$(jq -r '.[].number' <<<"$PRS" | head -n 3)
+          if [ -z "$nums" ]; then
+            nums=$(gh api -X GET "repos/$REPO/pulls" -f state=open -f head="$OWNER:$BRANCH" --jq '.[].number' | head -n 3)
+          fi
+          list=""
+          for n in $nums; do
+            case "$n" in ''|*[!0-9]*) echo "PR 번호 형식 이상 → 건너뜀"; continue;; esac
+            list="$list $n"
+          done
+          echo "list=${list# }" >> "$GITHUB_OUTPUT"
+          echo "대상 PR: ${list:-없음}"
+      - name: ops-gate 토큰(ops-exec actions 쓰기만)
+        if: steps.pr.outputs.list != ''
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.OPS_GATE_CLIENT_ID }}
+          private-key: ${{ secrets.OPS_GATE_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ops-exec
+          permission-actions: write
+      - name: ops-exec ops-approval 부르기
+        if: steps.pr.outputs.list != ''
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          OWNER: ${{ github.repository_owner }}
+          LIST: ${{ steps.pr.outputs.list }}
+        run: |
+          for n in $LIST; do
+            gh workflow run ops-approval.yml -R "$OWNER/ops-exec" --ref main -f pr="$n"
+          done
