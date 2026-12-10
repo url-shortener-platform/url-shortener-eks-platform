@@ -14,11 +14,12 @@ on:
 
 permissions: {}
 
-# 한 번에 하나씩. 승인을 기다리는 동안 뒤 요청은 줄을 선다(취소하지 않음).
+# 한 번에 하나씩. 승인을 기다리는 동안 뒤 요청 하나가 대기한다(그 뒤에 또 오면 앞 대기 run은 GitHub가 취소, apply 0회).
+# queue: max는 쓰지 않는다: 12-10 첫 시험에서 run이 queued로 남고 승인 대기(pending_deployments)가 비어
+# Review deployments 버튼이 나오지 않았다(exec-gate는 queue 없이 정상).
 concurrency:
   group: dns-apply
   cancel-in-progress: false
-  queue: max
 
 env:
   TF_DIR: terraform/dns
