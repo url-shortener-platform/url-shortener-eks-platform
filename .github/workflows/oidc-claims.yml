@@ -6,6 +6,10 @@ run-name: oidc-claims ${{ github.ref_name }}
 
 on:
   workflow_dispatch:
+  # workflow_dispatch는 기본 브랜치에 있는 workflow만 부를 수 있어, 시험 PR 안에서 한 번 돈다(이 PR은 마지막에 이 파일을 지운다).
+  pull_request:
+    branches: [dev]
+    paths: [.github/workflows/oidc-claims.yml]
 
 permissions:
   id-token: write
