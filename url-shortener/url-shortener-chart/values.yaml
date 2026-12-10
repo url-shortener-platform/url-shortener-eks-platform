@@ -5,6 +5,7 @@ api:
   smokeTest:
     enabled: false
   port: 8000
+  preStopSleepSeconds: 5 # 종료 전 대기(초). 교체 중 연결 거부 방지, terminationGracePeriodSeconds(30)보다 작게
   image:
     repository: url-shortener-api
     tag: v1
