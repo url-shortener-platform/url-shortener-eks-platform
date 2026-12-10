@@ -7,6 +7,7 @@
 |---|---|---|
 | `ops-main.<branch>.json` | 코드 소유자 승인 | PR 필수(승인 0명), 코드 소유자 승인, 새 push에 승인 취소, 필수 검사 `ops-scope`·`ops-check`·`C03 Main PR Gate` 출처 GitHub Actions(15368) 고정, 최신 base 필요(strict). **우회 없음** |
 | `ops-lock.<branch>.json` | 직접 push 차단 | Restrict updates. 우회는 ops-merge App(6041217), 저장소 관리자(역할 5), 승인자 팀 ops-approvers(팀 20987998, 2단계-7), **모두 PR에서만** |
+| `ops-main.<branch>.json`의 `ops-approval`(2단계-8-6) | 본인 승인 필수 검사 | 필수 검사에 `ops-approval` 추가, 출처 ops-approval App(6128232) 고정. 승인할 수 있는 사람이 2명 이상이면 요청자 본인 승인으로 코드 소유자 승인을 채울 수 없다(판정은 ops-exec `scripts/approval.py`). 자동 병합도 이 상태 success를 요구 |
 | `snapshot-main-20261204.json` | 원복 기준 | 바꾸기 전 main 클래식 보호(승인 1, 새 push에 승인 취소, C03 strict, force push·삭제 금지) |
 
 역할 나눔: 클래식 보호는 C03·strict·force push 금지, 룰셋은 코드 소유자 승인·검사 출처 고정·push 차단.

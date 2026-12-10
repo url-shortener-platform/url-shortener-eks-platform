@@ -45,8 +45,9 @@ def pr(number=70, base="lock-test", login=BOT, branch=BRANCH, sha=SHA, repo=REPO
 
 class Fake:
     def __init__(self, pulls, files=(OPEN_FILE,), runs=ALL_OK, rules=RULES_OK, codeowners=CODEOWNERS, errors=(),
-                 cost_annotations=(), behind=0):
+                 cost_annotations=(), behind=0, approval="success"):
         self.pulls, self.files, self.runs, self.rules = list(pulls), list(files), runs, rules
+        self.approval = approval
         self.codeowners, self.errors, self.cost = codeowners, list(errors), list(cost_annotations)
         self.behind = behind
 
@@ -59,6 +60,8 @@ class Fake:
             return [{"filename": f} for f in self.files] if "page=1" in path else []
         if path == f"/repos/{REPO}/commits/{SHA}/check-runs?per_page=100":
             return {"check_runs": self.runs}
+        if path == f"/repos/{REPO}/commits/{SHA}/status":
+            return {"statuses": [{"context": "ops-approval", "state": self.approval}] if self.approval else []}
         if path.startswith(f"/repos/{REPO}/check-runs/") and path.endswith("/annotations?per_page=50"):
             return self.cost
         if path.startswith(f"/repos/{REPO}/contents/.github%2FCODEOWNERS") or path.startswith(f"/repos/{REPO}/contents/.github/CODEOWNERS"):
@@ -109,6 +112,13 @@ class AutomergeGateTest(unittest.TestCase):
         self.assertEqual(go(Fake([pr()], runs=cost_run, cost_annotations=[]))[0], [], "등급을 못 읽으면 병합 안 함")
         ok = [{"title": "ops-cost", "message": json.dumps({"level": "pass"})}]
         self.assertEqual(len(go(Fake([pr()], runs=cost_run, cost_annotations=ok))[0]), 1)
+
+    def test_ops_approval_status_required(self):
+        for state in ("pending", "failure", "error", None):
+            merges, log, _ = go(Fake([pr()], approval=state))
+            self.assertEqual(merges, [], state)
+            self.assertIn(f"ops-approval {state or '없음'}", log[-1])
+        self.assertEqual(len(go(Fake([pr()], approval="success"))[0]), 1)
 
     def test_missing_device_blocks_and_marks_broken(self):
         for drop in ("pull_request", "required_status_checks", "update"):

@@ -8,6 +8,7 @@ PR 코드는 받지 않고 PR 정보·파일 목록·check run·브랜치 규칙
   1. OPS_AUTOMERGE가 대상 브랜치를 허용(off: 없음, lock-test: lock-test만, on: main·lock-test)
   2. AI App(hermes-pr)이 같은 저장소의 ops/op-… 브랜치로 연 열린 PR이고, 판정한 커밋이 PR의 최신 커밋
   3. 필수 검사(ops-scope·ops-check·C03 Main PR Gate) 모두 성공, 비용 등급이 통과(승인 필요·거절이 아님)
+     본인 승인 검사 상태 ops-approval도 success(2단계-8-6. ops-exec가 ops-approval App으로 쓰고, 룰셋이 출처를 고정)
   4. 바뀐 파일이 모두 CODEOWNERS 담당자 없는 경로(대상 브랜치의 CODEOWNERS), CODEOWNERS 오류 0건
   5. 대상 브랜치 규칙에 두 장치가 모두 켜져 있음: 코드 소유자 승인·새 push에 승인 취소·필수 검사 출처 고정(ops-main),
      직접 push 차단(ops-lock). 장치가 빠졌으면 병합 0회이고 실행을 실패로 표시한다(사용자에게 알림).
@@ -33,6 +34,7 @@ import notify_gate as ng  # noqa: E402
 
 ACTIONS_APP_ID = 15368            # 필수 검사 출처(GitHub Actions)
 COST_RUN = "비용 검사(Infracost)"  # ops-check의 비용 job. ops-cost annotation에 등급이 있다
+APPROVAL_CONTEXT = "ops-approval"   # 본인 승인 필수 검사(커밋 상태, 2단계-8-6)
 MODES = {"off": (), "lock-test": ("lock-test",), "on": ("main", "lock-test")}
 CODEOWNERS_PATHS = (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS")
 
@@ -131,6 +133,9 @@ def judge_pr(get: Get, repo: str, pr: Dict[str, Any], sha: str, app_logins: List
     overall = ng.judge(runs)
     if overall != "passed":
         return None, f"필수 검사 {overall or '진행 중'}"
+    approval = approval_state(get, repo, sha)
+    if approval != "success":
+        return None, f"{APPROVAL_CONTEXT} {approval or '없음'}"
     level = cost_level(get, repo, runs)
     if level != "pass":
         return None, f"비용 등급 {level}(통과가 아니면 사람 승인·병합)"
@@ -156,6 +161,14 @@ def judge_pr(get: Get, repo: str, pr: Dict[str, Any], sha: str, app_logins: List
     if behind > 0:
         return "update", f"대상 브랜치보다 {behind}커밋 뒤처짐 → 갱신(검사가 다시 돈 뒤 병합 판정)"
     return "merge", "병합 대상"
+
+
+def approval_state(get: Get, repo: str, sha: str) -> Optional[str]:
+    """커밋의 ops-approval 최신 상태(success|pending|failure|error), 없으면 None."""
+    for s in (get(f"/repos/{repo}/commits/{sha}/status") or {}).get("statuses") or []:
+        if s.get("context") == APPROVAL_CONTEXT:
+            return s.get("state")
+    return None
 
 
 def gh_files(get: Get, repo: str, number: int) -> List[str]:
