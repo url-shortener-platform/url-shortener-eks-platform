@@ -1,0 +1,31 @@
+# 4단계-3 시험용: GitHub가 이 저장소 job에 주는 OIDC 토큰의 클레임 형식을 확인한다(AWS 역할 신뢰 조건을 맞추려고).
+# 토큰 자체는 출력하지 않는다(마스크). 클레임(sub·job_workflow_ref 등)은 비밀이 아니다. AWS는 부르지 않는다.
+# dev에서 한 번 돌려 결과를 확인한 뒤 지운다(남아 있으면 dev→main AI 승격이 .github 경로로 거절된다).
+name: oidc-claims
+run-name: oidc-claims ${{ github.ref_name }}
+
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+
+concurrency:
+  group: oidc-claims
+  cancel-in-progress: false
+
+jobs:
+  claims:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: 토큰 클레임 확인(토큰은 출력하지 않음)
+        shell: bash
+        run: |
+          set -euo pipefail
+          jwt="$(curl -fsS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" | jq -r .value)"
+          echo "::add-mask::${jwt}"
+          payload="$(cut -d. -f2 <<<"${jwt}" | tr '_-' '/+')"
+          while [ $(( ${#payload} % 4 )) -ne 0 ]; do payload="${payload}="; done
+          base64 -d <<<"${payload}" | jq '{sub, aud, ref, environment, job_workflow_ref, workflow_ref, repository, repository_id, repository_owner_id}'
