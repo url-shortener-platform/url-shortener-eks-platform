@@ -97,8 +97,9 @@ data "aws_iam_policy_document" "read" {
 }
 
 resource "aws_iam_role" "plan" {
-  name                 = "urlshortener-gha-dns-plan"
-  description          = "4단계 apply.yml의 승인 전 plan(하위 존 레코드 읽기만)"
+  name = "urlshortener-gha-dns-plan"
+  # IAM 설명은 ASCII만 받는다(12-10 apply에서 한글 설명이 ValidationError).
+  description          = "Stage 4 apply.yml pre-approval plan: read ops.bidservice.store records only"
   assume_role_policy   = data.aws_iam_policy_document.plan_trust.json
   max_session_duration = 3600
 }
@@ -177,7 +178,7 @@ data "aws_iam_policy_document" "write" {
 
 resource "aws_iam_role" "dns" {
   name                 = "urlshortener-gha-dns-apply"
-  description          = "4단계 apply.yml의 화면 승인 뒤 apply(ops.bidservice.store 레코드만)"
+  description          = "Stage 4 apply.yml after screen approval: change ops.bidservice.store A/CNAME/TXT only"
   assume_role_policy   = data.aws_iam_policy_document.dns_trust.json
   max_session_duration = 3600
 }
