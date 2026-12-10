@@ -1,0 +1,36 @@
+name: exec-gate
+run-name: exec-gate ${{ inputs.request_id }} ${{ inputs.digest }}
+
+# 화면 승인 관문(ops-agent 설계 exec-gate, 4단계-1). 비공개 ops-exec의 ops-run(gate job)이 ops-gate App으로 부른다.
+# 이 workflow는 비밀도 권한도 쓰지 않는다. 하는 일은 환경 exec-prod의 필수 승인을 기다리는 것뿐이다.
+# 승인하면 job이 끝나고, ops-run이 이 run의 승인 기록(GET .../runs/{id}/approvals)과 run 이름·파일 경로·브랜치·부른 쪽을
+# GitHub API로 다시 조회해 맞을 때만 같은 요청을 실행한다. 승인이 30분 안에 없거나 거절하면 ops-run이 이 run을 취소하고 조치 0회.
+# run 이름에는 요청 번호와 확인 코드만 둔다(요청 원문은 공개 저장소에 남기지 않고 Slack 승인 카드에만 있다).
+# 승인하기 전에 Slack 카드의 확인 코드와 이 run 이름의 확인 코드가 같은지 본다.
+on:
+  workflow_dispatch:
+    inputs:
+      request_id: {description: "op-xxxxxxxx", required: true, type: string}
+      digest: {description: "확인 코드(12자리)", required: true, type: string}
+
+permissions: {}
+
+concurrency:
+  group: exec-gate-${{ inputs.request_id }}
+  cancel-in-progress: false
+
+jobs:
+  approve:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: exec-prod
+    steps:
+      - name: 승인 기록
+        env:
+          RID: ${{ inputs.request_id }}
+          DIGEST: ${{ inputs.digest }}
+        run: |
+          case "$RID" in op-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;; *) echo "요청 번호 형식 아님"; exit 1;; esac
+          case "$DIGEST" in *[!0-9a-f]*|'') echo "확인 코드 형식 아님"; exit 1;; esac
+          [ "${#DIGEST}" -eq 12 ] || { echo "확인 코드 길이 아님"; exit 1; }
+          echo "승인됨: $RID 확인 코드 $DIGEST. 실행은 ops-exec의 ops-run이 이 run의 승인 기록을 조회해 이어간다."

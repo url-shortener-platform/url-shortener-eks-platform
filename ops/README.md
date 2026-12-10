@@ -29,6 +29,8 @@ DNS 레코드 값 파일 `terraform/dns/surface.auto.tfvars.json`(하위 존 `op
 
 본인 승인 필수 검사(2단계-8-6, 설계 결정 2): PR이 열리거나 바뀌거나 리뷰가 달리면 `ops-approval-signal`(권한·비밀 없음)이 돌고, 그 뒤 main의 `ops-approval-notify`(workflow_run)가 ops-gate App으로 비공개 ops-exec의 `ops-approval`에 PR 번호만 넘긴다. ops-exec는 파일마다 CODEOWNERS 담당 팀 → 신원 대응표 역할로 승인할 수 있는 사람을 세어, 2명 이상인데 요청자 본인 승인만 있으면 failure, 담당자 승인이 없으면 pending, 1명뿐이면 본인 승인을 허용하고 요청 상태 Issue에 기록한다. 상태 `ops-approval`은 ops-approval App(statuses 쓰기만, 키는 ops-exec에만)이 쓰고, main·lock-test 룰셋의 필수 검사가 출처를 그 App으로 고정한다. 자동 병합(`ops-automerge`)도 이 상태가 success일 때만 병합한다. 사람 PR은 작성자 본인 승인을 GitHub가 막으므로 바로 success다.
 
+화면 승인 관문(4단계-1, exec-gate): 자동 4종 밖 조치(`rds-temp-user`·`security-patch`)는 비공개 ops-exec의 `ops-run`이 Slack 요청 원문을 직접 읽어 승인 카드를 올린 뒤, ops-gate App으로 이 저장소의 `exec-gate`(환경 `exec-prod`: 필수 승인자, main만, 관리자 우회 끔)를 부른다. `exec-gate`는 비밀·권한 없이 승인 대기만 한다. ops-run이 그 run의 승인 기록·run 이름(요청 번호·확인 코드)·파일 경로·브랜치·부른 쪽을 API로 조회해 맞을 때만 실행하고, 30분 안에 승인이 없거나 거절하면 그 run을 취소하고 조치 0회다. 요청 원문은 이 공개 저장소에 남기지 않는다.
+
 승격 PR(2단계-8-3 G2): 에이전트가 `promote/op-<요청번호>-<커밋 7자리>` 브랜치를 dev 커밋 그대로 만들어 main으로 연다. `ops-scope` S6는 base가 main인지, head 커밋이 이름의 7자리로 시작하고 dev에 들어 있는지(GitHub compare), 경로가 dev·main 허용 범위 안이고 금지 경로가 아닌지 본다. 검사가 끝나면 값 PR처럼 `ops-notify`가 알리고, 자동 병합(`ops-automerge`)은 `ops/op-` 브랜치만 보므로 승격 PR은 사람이 병합한다.
 
 dev 맞추기 PR(S7): main은 최신 main을 포함한 PR만 병합하므로(ops-lock 최신 요구), dev 배포 커밋에 main이 없으면 에이전트가 먼저 `sync/op-<요청번호>-<main 커밋 7자리>` 브랜치를 main 커밋 그대로 만들어 dev로 PR을 연다. S7은 base가 dev인지, head 커밋이 이름과 같고 main에 들어 있는지만 본다. 사람이 "Create a merge commit"으로 병합하고, 배포가 Healthy가 되면 다시 승격을 요청한다.
