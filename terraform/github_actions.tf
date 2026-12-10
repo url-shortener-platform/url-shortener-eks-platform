@@ -1,12 +1,11 @@
-# GitHub OIDC Provider 등록 (AWS가 GitHub Actions 토큰을 신뢰하게 됨)
-module "github_oidc_provider" {
-  source  = "terraform-aws-modules/iam/aws//modules/iam-oidc-provider"
-  version = "6.4.0"
+# GitHub OIDC 공급자는 계정에 하나뿐이라 terraform/github-oidc root가 소유한다(4단계-3, 12-10).
+# 핵심 root는 EKS와 함께 자주 만들고 지우므로 여기 두면 DNS 역할의 입구가 같이 사라진다.
+# 예전 state에 남아 있으면 지우지 않고 state에서만 놓아준다. 핵심 root를 apply하기 전에 github-oidc를 먼저 apply한다.
+removed {
+  from = module.github_oidc_provider
 
-  url = "https://token.actions.githubusercontent.com" # ← 추가 (thumbprint 자동 계산)
-
-  tags = {
-    Name = "${var.project_name}-github-oidc"
+  lifecycle {
+    destroy = false
   }
 }
 

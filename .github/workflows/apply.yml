@@ -1,0 +1,252 @@
+# DNS 레코드 apply 관문(ops-agent 4단계-4, T0). 하위 존 ops.bidservice.store의 레코드만 바꾼다.
+# 순서: plan(읽기 역할) → 승인 카드(ops-exec가 Slack 원문으로) → 환경 dns-apply 화면 승인 → 다시 plan·해시 대조 → apply(쓰기 역할) → 결과.
+# AWS 역할은 이 파일(main)의 job만 받는다(terraform/github-oidc: job_workflow_ref·ref·repository_id·sub, 쓰기는 environment까지).
+# 판정은 ops/checks/dns_apply.py. 로그에는 레코드 이름·동작·해시만 쓰고 값(별칭 대상 등)은 쓰지 않는다.
+# 다시 실행(run_attempt>1)·정지 표시(OPS_EXEC_STOP≠0)·기한(카드 30분) 밖·해시 불일치면 apply 0회.
+# 거절·만료로 main에 남은 값은 다음 push의 plan에 섞여 plan 단계에서 막힌다(되돌리기 PR이 먼저).
+name: DNS apply
+run-name: dns-apply ${{ github.sha }}
+
+on:
+  push:
+    branches: [main]
+    paths: [terraform/dns/surface.auto.tfvars.json]
+
+permissions: {}
+
+# 한 번에 하나씩. 승인을 기다리는 동안 뒤 요청은 줄을 선다(취소하지 않음).
+concurrency:
+  group: dns-apply
+  cancel-in-progress: false
+  queue: max
+
+env:
+  TF_DIR: terraform/dns
+  AWS_REGION: ap-northeast-2
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: read
+    outputs:
+      digest: ${{ steps.plan.outputs.digest }}
+      empty: ${{ steps.plan.outputs.empty }}
+      changes: ${{ steps.plan.outputs.changes }}
+      names: ${{ steps.expect.outputs.names }}
+      request_id: ${{ steps.request.outputs.request_id }}
+      pr: ${{ steps.request.outputs.pr }}
+      until: ${{ steps.until.outputs.until }}
+    steps:
+      - name: 다시 실행·정지 표시 확인
+        env:
+          ATTEMPT: ${{ github.run_attempt }}
+          STOP: ${{ vars.OPS_EXEC_STOP }}
+        run: |
+          [ "$ATTEMPT" = "1" ] || { echo "::error::다시 실행은 받지 않는다(run_attempt=$ATTEMPT). 새 push로 요청"; exit 1; }
+          [ "${STOP:-}" = "0" ] || { echo "::error::정지 표시 OPS_EXEC_STOP=${STOP:-없음}(0이 아니면 멈춤)"; exit 1; }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # 버전 6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: 이번 push가 바꾼 레코드 이름
+        id: expect
+        env:
+          BEFORE: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # push 전 값 파일(API로 읽음). 없거나 못 읽으면 빈 값 → 모든 레코드를 이번 변경으로 보고, plan과 어긋나면 거절된다(안전한 쪽)
+          gh api -H "Accept: application/vnd.github.raw" "repos/$GITHUB_REPOSITORY/contents/$TF_DIR/surface.auto.tfvars.json?ref=$BEFORE" \
+            > "$RUNNER_TEMP/before.json" 2>/dev/null || : > "$RUNNER_TEMP/before.json"
+          python3 ops/checks/dns_apply.py expect --before "$RUNNER_TEMP/before.json" --after "$TF_DIR/surface.auto.tfvars.json"
+      - name: 요청 번호(AI 값 PR이면)
+        id: request
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 ops/checks/dns_apply.py request --sha "$GITHUB_SHA"
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.14.7
+          terraform_wrapper: false
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # 버전 6.3.0
+        with:
+          role-to-assume: ${{ vars.DNS_PLAN_ROLE_ARN }}
+          role-session-name: dns-plan-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: plan(읽기, 잠금 없음)
+        id: plan
+        env:
+          ACCOUNT: ${{ vars.APP_AWS_ACCOUNT_ID }}
+          NAMES: ${{ steps.expect.outputs.names }}
+        run: |
+          terraform -chdir="$TF_DIR" init -input=false -no-color \
+            -backend-config="bucket=urlshortener-tfstate-${ACCOUNT}-ap-northeast-2" -backend-config="key=urlshortener/dns/records.tfstate" \
+            -backend-config="region=$AWS_REGION" -backend-config="encrypt=true" -backend-config="use_lockfile=true" > /dev/null
+          terraform -chdir="$TF_DIR" plan -input=false -no-color -lock=false -var "expected_account_id=$ACCOUNT" -out=tfplan > /dev/null
+          terraform -chdir="$TF_DIR" show -json tfplan > "$RUNNER_TEMP/show.json"
+          rm -f "$TF_DIR/tfplan"
+          python3 ops/checks/dns_apply.py plan --show "$RUNNER_TEMP/show.json" --expected "$NAMES"
+          rm -f "$RUNNER_TEMP/show.json"
+      - name: 승인 기한(카드 30분)
+        id: until
+        run: echo "until=$(( $(date +%s) + 30 * 60 ))" >> "$GITHUB_OUTPUT"
+
+  card:
+    needs: plan
+    if: needs.plan.outputs.empty == 'false' && needs.plan.outputs.request_id != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: ops-gate 토큰(ops-exec actions 쓰기만)
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.OPS_GATE_CLIENT_ID }}
+          private-key: ${{ secrets.OPS_GATE_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ops-exec
+          permission-actions: write
+      - name: ops-exec dns-notify(카드)
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          OWNER: ${{ github.repository_owner }}
+          RID: ${{ needs.plan.outputs.request_id }}
+          DIGEST: ${{ needs.plan.outputs.digest }}
+          UNTIL: ${{ needs.plan.outputs.until }}
+          CHANGES: ${{ needs.plan.outputs.changes }}
+        run: >-
+          gh workflow run dns-notify.yml -R "$OWNER/ops-exec" --ref main -f phase=card -f request_id="$RID" -f run_id="$GITHUB_RUN_ID"
+          -f digest="$DIGEST" -f until="$UNTIL" -f changes="$CHANGES" -f outcome=pending
+
+  apply:
+    needs: plan
+    if: needs.plan.outputs.empty == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: dns-apply
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      reason: ${{ steps.guard.outputs.reason || steps.replan.outputs.reason || steps.apply.outputs.reason }}
+    steps:
+      - name: 다시 실행·정지 표시·기한 다시 확인
+        id: guard
+        env:
+          ATTEMPT: ${{ github.run_attempt }}
+          STOP: ${{ vars.OPS_EXEC_STOP }}
+          UNTIL: ${{ needs.plan.outputs.until }}
+        run: |
+          stop() { echo "reason=$1" >> "$GITHUB_OUTPUT"; echo "::error::$2"; exit 1; }
+          [ "$ATTEMPT" = "1" ] || stop rerun "다시 실행은 받지 않는다(run_attempt=$ATTEMPT)"
+          [ "${STOP:-}" = "0" ] || stop stopped "정지 표시 OPS_EXEC_STOP=${STOP:-없음}"
+          [ "$(date +%s)" -le "${UNTIL:-0}" ] || stop expired "승인 기한(카드 30분) 지남. apply 0회"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # 버전 6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.14.7
+          terraform_wrapper: false
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # 버전 6.3.0
+        with:
+          role-to-assume: ${{ vars.DNS_APPLY_ROLE_ARN }}
+          role-session-name: dns-apply-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: 다시 plan(잠금)·카드 해시 대조
+        id: replan
+        env:
+          ACCOUNT: ${{ vars.APP_AWS_ACCOUNT_ID }}
+          NAMES: ${{ needs.plan.outputs.names }}
+          WANT: ${{ needs.plan.outputs.digest }}
+        run: |
+          terraform -chdir="$TF_DIR" init -input=false -no-color \
+            -backend-config="bucket=urlshortener-tfstate-${ACCOUNT}-ap-northeast-2" -backend-config="key=urlshortener/dns/records.tfstate" \
+            -backend-config="region=$AWS_REGION" -backend-config="encrypt=true" -backend-config="use_lockfile=true" > /dev/null
+          terraform -chdir="$TF_DIR" plan -input=false -no-color -var "expected_account_id=$ACCOUNT" -out=tfplan > /dev/null
+          terraform -chdir="$TF_DIR" show -json tfplan > "$RUNNER_TEMP/show.json"
+          python3 ops/checks/dns_apply.py plan --show "$RUNNER_TEMP/show.json" --expected "$NAMES" --want "$WANT" \
+            || { rm -f "$RUNNER_TEMP/show.json" "$TF_DIR/tfplan"; echo "reason=digest" >> "$GITHUB_OUTPUT"; exit 1; }
+          rm -f "$RUNNER_TEMP/show.json"
+      - name: apply(대조한 plan 파일 그대로)
+        id: apply
+        run: |
+          terraform -chdir="$TF_DIR" apply -input=false -no-color tfplan > /dev/null || { echo "reason=apply" >> "$GITHUB_OUTPUT"; echo "::error::apply 실패"; exit 1; }
+          rm -f "$TF_DIR/tfplan"
+          echo "apply 끝"
+      - name: apply 뒤 남은 변경 없음 확인
+        env:
+          ACCOUNT: ${{ vars.APP_AWS_ACCOUNT_ID }}
+        run: |
+          set +e
+          terraform -chdir="$TF_DIR" plan -input=false -no-color -detailed-exitcode -var "expected_account_id=$ACCOUNT" > /dev/null
+          code=$?
+          [ "$code" = "0" ] && echo "남은 변경 없음" || { echo "::error::apply 뒤에도 변경이 남음(plan exit $code)"; exit 1; }
+
+  timer:
+    needs: plan
+    if: needs.plan.outputs.empty == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      actions: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # 버전 6
+        with:
+          sparse-checkout: ops/checks
+          persist-credentials: false
+      - name: 기한까지 승인이 없으면 run 취소
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          UNTIL: ${{ needs.plan.outputs.until }}
+        run: python3 ops/checks/dns_apply.py timer --until "$UNTIL"
+
+  result:
+    needs: [plan, card, apply, timer]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # 버전 6
+        with:
+          sparse-checkout: ops/checks
+          persist-credentials: false
+      - name: 결과 판정(job 결과·승인 기록을 API로 다시 읽음)
+        id: outcome
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PLAN: ${{ needs.plan.result }}
+          APPLY: ${{ needs.apply.result }}
+          EMPTY: ${{ needs.plan.outputs.empty }}
+          UNTIL: ${{ needs.plan.outputs.until || '0' }}
+          REASON: ${{ needs.apply.outputs.reason }}
+        run: python3 ops/checks/dns_apply.py outcome --plan "$PLAN" --apply "$APPLY" --empty "$EMPTY" --until "$UNTIL" --reason "$REASON"
+      - name: ops-gate 토큰(ops-exec actions 쓰기만)
+        if: needs.plan.outputs.request_id != ''
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.OPS_GATE_CLIENT_ID }}
+          private-key: ${{ secrets.OPS_GATE_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ops-exec
+          permission-actions: write
+      - name: ops-exec dns-notify(결과)
+        if: needs.plan.outputs.request_id != ''
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          OWNER: ${{ github.repository_owner }}
+          RID: ${{ needs.plan.outputs.request_id }}
+          DIGEST: ${{ needs.plan.outputs.digest }}
+          CHANGES: ${{ needs.plan.outputs.changes }}
+          OUTCOME: ${{ steps.outcome.outputs.outcome }}
+        run: >-
+          gh workflow run dns-notify.yml -R "$OWNER/ops-exec" --ref main -f phase=result -f request_id="$RID" -f run_id="$GITHUB_RUN_ID"
+          -f digest="$DIGEST" -f until=0 -f changes="$CHANGES" -f outcome="$OUTCOME"
