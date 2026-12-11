@@ -9,6 +9,8 @@
   request  push 커밋을 만든 PR이 AI 값 PR(ops/op-…)이면 요청 번호. 사람 push면 빈 값(카드 없음, 승인은 run 화면에서).
   outcome  run의 job 결과와 승인 기록을 GitHub API로 다시 읽어 결과를 정한다(넘겨받은 값을 믿지 않는다).
   timer    승인 기한이 지나도 apply job이 승인 대기면 run을 취소한다(GitHub 승인 대기는 30일까지 열려 있음).
+  verify   apply 뒤 하위 존 권한 네임서버에 직접 물어 바뀐 이름이 기대값과 같은지 본다(4단계-5, 읽기 전용).
+           공개 리졸버는 부정 캐시·전파 지연이 있어 쓰지 않는다. 같을 때까지 정해진 시간 다시 묻는다.
 출력은 GITHUB_OUTPUT. 레코드 값(별칭 대상 등)은 로그에 쓰지 않고 이름·동작·해시만 쓴다.
 """
 from __future__ import annotations
@@ -19,6 +21,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import urllib.error
@@ -94,10 +97,68 @@ def request_of(pulls: List[Dict[str, Any]]) -> Tuple[str, str]:
     return "", ""
 
 
+# ---------- verify ----------
+ZONE = "ops.bidservice.store"
+VERIFY_TYPES = ("A", "CNAME", "TXT")
+
+
+def _norm_host(s: str) -> str:
+    return s.strip().rstrip(".").lower()
+
+
+def _txt_join(lines: List[str]) -> List[str]:
+    """dig +short TXT 한 줄('"ab" "cd"')을 값 하나로 잇는다."""
+    out = []
+    for line in lines:
+        parts = re.findall(r'"((?:[^"\\]|\\.)*)"', line)
+        out.append("".join(parts) if parts else line.strip())
+    return out
+
+
+def record_ok(want: Optional[Dict[str, Any]], answers: Dict[str, List[str]]) -> bool:
+    """want=None이면 지운 이름: 세 종류 모두 답이 없어야 한다. A(별칭)는 대상 주소를 모르니 답이 있으면 맞다."""
+    if want is None:
+        return not any(answers.get(t) for t in VERIFY_TYPES)
+    typ, got = want.get("type"), answers.get(want.get("type"), [])
+    if typ == "A":
+        return bool(got)
+    if typ == "CNAME":
+        return [_norm_host(g) for g in got] == [_norm_host(str(want.get("value", "")))]
+    if typ == "TXT":
+        return _txt_join(got) == [str(want.get("value", ""))]
+    return False
+
+
+def verify_names(names: List[str], after: Dict[str, Any], ask, sleep=time.sleep, clock=time.time,
+                 deadline_s: int = 300, every_s: int = 15) -> Tuple[bool, List[str]]:
+    """(모두 맞음, 아직 다른 이름들). ask(fqdn, type) → 답 목록."""
+    end = clock() + deadline_s
+    left = list(names)
+    while True:
+        left = [n for n in left
+                if not record_ok(after.get(n), {t: ask(f"{n}.{ZONE}", t) for t in
+                                                (VERIFY_TYPES if after.get(n) is None else (after[n].get("type"),))})]
+        if not left or clock() >= end:
+            return not left, left
+        sleep(every_s)
+
+
+def _dig(server: Optional[str], fqdn: str, typ: str) -> List[str]:
+    cmd = ["dig", "+short", "+time=3", "+tries=2"] + (["+norecurse", f"@{server}"] if server else []) + [fqdn, typ]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+    return [l for l in r.stdout.splitlines() if l.strip() and not l.startswith(";")]
+
+
+def authoritative_ns() -> Optional[str]:
+    ns = sorted(_norm_host(x) for x in _dig(None, ZONE, "NS"))
+    return ns[0] if ns else None
+
+
 # ---------- outcome ----------
 def outcome_of(plan_result: str, apply_result: str, approvals: List[Dict[str, Any]], empty: bool,
-               until_epoch: int, now_epoch: int, reason: str = "") -> str:
-    """applied·rejected·expired·refused·failed·noop. reason은 apply job이 멈춘 이유(expired·stopped·rerun·digest·apply)."""
+               until_epoch: int, now_epoch: int, reason: str = "", verified: str = "true") -> str:
+    """applied·applied_unverified·rejected·expired·refused·failed·noop. reason은 apply job이 멈춘 이유(expired·stopped·rerun·digest·apply).
+    verified는 verify job 결과("true"면 권한 서버에서 확인됨)."""
     states = {a.get("state") for a in approvals or [] if ENVIRONMENT in [e.get("name") for e in a.get("environments") or []]}
     if plan_result != "success":
         return "refused"
@@ -106,7 +167,7 @@ def outcome_of(plan_result: str, apply_result: str, approvals: List[Dict[str, An
     if "rejected" in states:
         return "rejected"
     if apply_result == "success":
-        return "applied"
+        return "applied" if verified == "true" else "applied_unverified"
     if "approved" in states:
         return "expired" if reason == "expired" else "failed"   # 늦은 클릭은 만료, 해시 불일치·apply 실패는 실패
     if apply_result in ("cancelled", "skipped", "") or (until_epoch and now_epoch > until_epoch):
@@ -160,6 +221,9 @@ def main(argv: List[str]) -> int:
     o = sub.add_parser("outcome"); o.add_argument("--plan", required=True); o.add_argument("--apply", default="")
     o.add_argument("--empty", default="false"); o.add_argument("--until", default="0")
     o.add_argument("--reason", default="")
+    o.add_argument("--verified", default="true")
+    v = sub.add_parser("verify"); v.add_argument("--after", required=True); v.add_argument("--names", required=True)
+    v.add_argument("--deadline", type=int, default=300)
     t = sub.add_parser("timer"); t.add_argument("--until", required=True)
     a = ap.parse_args(argv)
     repo, run_id = os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("GITHUB_RUN_ID", "")
@@ -186,8 +250,19 @@ def main(argv: List[str]) -> int:
     if a.cmd == "outcome":
         st, approvals = _call("GET", f"/repos/{repo}/actions/runs/{run_id}/approvals")
         res = outcome_of(a.plan, a.apply, approvals if st == 200 else [], a.empty == "true", int(a.until or 0), int(time.time()),
-                         a.reason)
+                         a.reason, a.verified)
         out(outcome=res)
+        return 0
+    if a.cmd == "verify":
+        names = [n for n in a.names.split(",") if n]
+        server = authoritative_ns()
+        if not server:
+            out(verified="false")
+            return fail("하위 존 네임서버를 찾지 못함")
+        ok, left = verify_names(names, records(Path(a.after).read_text(encoding="utf-8")),
+                                lambda fqdn, typ: _dig(server, fqdn, typ), deadline_s=a.deadline)
+        print(f"권한 서버 조회: 확인 {len(names) - len(left)}/{len(names)}" + (f" · 아직 다름: {', '.join(left)}" if left else ""))
+        out(verified="true" if ok else "false")
         return 0
     if a.cmd == "timer":
         until = int(a.until)
