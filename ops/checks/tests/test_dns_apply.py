@@ -116,8 +116,63 @@ class OutcomeTest(unittest.TestCase):
         self.assertEqual(o("success", "failure", [appr("approved")], False, 100, 200, "expired"), "expired", "늦은 클릭")
         self.assertEqual(o("success", "failure", [appr("approved")], False, 100, 50, "digest"), "failed")
 
+    def test_applied_needs_verify(self):
+        o = d.outcome_of
+        self.assertEqual(o("success", "success", [appr("approved")], False, 100, 50, "", "true"), "applied")
+        self.assertEqual(o("success", "success", [appr("approved")], False, 100, 50, "", "false"), "applied_unverified")
+        self.assertEqual(o("success", "success", [appr("approved")], False, 100, 50, "", ""), "applied_unverified",
+                         "verify job이 돌지 못했으면 확인 안 됨")
+
     def test_other_environment_approval_is_ignored(self):
         self.assertEqual(d.outcome_of("success", "cancelled", [appr("approved", "exec-prod")], False, 100, 200), "expired")
+
+
+class Clock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+
+
+class VerifyTest(unittest.TestCase):
+    AFTER = {"status": {"type": "TXT", "value": "hello", "ttl": 300},
+             "docs": {"type": "CNAME", "value": "api.bidservice.store"},
+             "app": {"type": "A", "value": "traefik-nlb"}}
+
+    def test_record_ok(self):
+        ok = d.record_ok
+        self.assertTrue(ok(self.AFTER["status"], {"TXT": ['"hello"']}))
+        self.assertTrue(ok({"type": "TXT", "value": "a" * 300}, {"TXT": ['"' + "a" * 255 + '" "' + "a" * 45 + '"']}), "긴 TXT 조각")
+        self.assertFalse(ok(self.AFTER["status"], {"TXT": ['"old"']}))
+        self.assertFalse(ok(self.AFTER["status"], {"TXT": ['"hello"', '"x"']}), "값이 하나 더 있음")
+        self.assertTrue(ok(self.AFTER["docs"], {"CNAME": ["API.bidservice.store."]}))
+        self.assertFalse(ok(self.AFTER["docs"], {"CNAME": []}))
+        self.assertTrue(ok(self.AFTER["app"], {"A": ["192.0.2.10"]}))
+        self.assertFalse(ok(self.AFTER["app"], {"A": []}))
+        self.assertTrue(ok(None, {"A": [], "CNAME": [], "TXT": []}), "지운 이름")
+        self.assertFalse(ok(None, {"TXT": ['"hello"']}))
+
+    def test_retries_until_visible_then_stops(self):
+        seen = {"n": 0}
+
+        def ask(fqdn, typ):
+            seen["n"] += 1
+            self.assertEqual(fqdn, "status.ops.bidservice.store")
+            return ['"hello"'] if seen["n"] >= 3 else []
+        c = Clock()
+        self.assertEqual(d.verify_names(["status"], self.AFTER, ask, sleep=c.sleep, clock=c), (True, []))
+        self.assertEqual(c.t, 30)
+
+    def test_gives_up_at_deadline(self):
+        c = Clock()
+        ok, left = d.verify_names(["status", "gone"], self.AFTER, lambda f, t: ['"old"'] if t == "TXT" else [],
+                                  sleep=c.sleep, clock=c, deadline_s=60)
+        self.assertEqual((ok, left), (False, ["status", "gone"]))
+        self.assertLessEqual(c.t, 75)
 
 
 if __name__ == "__main__":

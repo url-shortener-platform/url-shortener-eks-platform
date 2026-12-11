@@ -1,7 +1,7 @@
 # DNS 레코드 apply 관문(ops-agent 4단계-4, T0). 하위 존 ops.bidservice.store의 레코드만 바꾼다.
 # 순서: plan(읽기 역할) → 승인 카드(ops-exec가 Slack 원문으로) → 환경 dns-apply 화면 승인 → 다시 plan·해시 대조 → apply(쓰기 역할) → 결과.
 # AWS 역할은 이 파일(main)의 job만 받는다(terraform/github-oidc: job_workflow_ref·ref·repository_id·sub, 쓰기는 environment까지).
-# 판정은 ops/checks/dns_apply.py. 로그에는 레코드 이름·동작·해시만 쓰고 값(별칭 대상 등)은 쓰지 않는다.
+# apply 뒤 verify job이 권한 네임서버에서 반영을 확인한다(4단계-5). 판정은 ops/checks/dns_apply.py. 로그에는 레코드 이름·동작·해시만 쓰고 값(별칭 대상 등)은 쓰지 않는다.
 # 다시 실행(run_attempt>1)·정지 표시(OPS_EXEC_STOP≠0)·기한(카드 30분) 밖·해시 불일치면 apply 0회.
 # 거절·만료로 main에 남은 값은 다음 push의 plan에 섞여 plan 단계에서 막힌다(되돌리기 PR이 먼저).
 name: DNS apply
@@ -207,8 +207,35 @@ jobs:
           UNTIL: ${{ needs.plan.outputs.until }}
         run: python3 ops/checks/dns_apply.py timer --until "$UNTIL"
 
+  # 4단계-5: apply 뒤 실제 DNS에 보이는지 하위 존 권한 네임서버에 직접 묻는다(읽기 전용, AWS 권한 없음, 최대 5분 다시 묻기).
+  # 값은 로그에 쓰지 않고 이름·확인 수만. 확인이 안 되면 결과는 applied_unverified(apply 자체는 끝남).
+  verify:
+    needs: [plan, apply]
+    if: needs.apply.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+    outputs:
+      verified: ${{ steps.v.outputs.verified }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # 버전 6
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            ops/checks
+            terraform/dns
+          persist-credentials: false
+      - name: dig 확인
+        run: command -v dig >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq dnsutils >/dev/null; }
+      - name: 권한 네임서버에서 바뀐 이름 확인
+        id: v
+        env:
+          NAMES: ${{ needs.plan.outputs.names }}
+        run: python3 ops/checks/dns_apply.py verify --after "$TF_DIR/surface.auto.tfvars.json" --names "$NAMES" --deadline 300
+
   result:
-    needs: [plan, card, apply, timer]
+    needs: [plan, card, apply, timer, verify]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -228,7 +255,10 @@ jobs:
           EMPTY: ${{ needs.plan.outputs.empty }}
           UNTIL: ${{ needs.plan.outputs.until || '0' }}
           REASON: ${{ needs.apply.outputs.reason }}
-        run: python3 ops/checks/dns_apply.py outcome --plan "$PLAN" --apply "$APPLY" --empty "$EMPTY" --until "$UNTIL" --reason "$REASON"
+          VERIFIED: ${{ needs.verify.outputs.verified }}
+        run: >-
+          python3 ops/checks/dns_apply.py outcome --plan "$PLAN" --apply "$APPLY" --empty "$EMPTY" --until "$UNTIL"
+          --reason "$REASON" --verified "$VERIFIED"
       - name: ops-gate 토큰(ops-exec actions 쓰기만)
         if: needs.plan.outputs.request_id != ''
         id: app
