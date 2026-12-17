@@ -1,0 +1,68 @@
+# 후속 작업 알림(ops-agent 6단계-1 C1·C2). 값 PR이 후속 요청서(ops/requests/op-<8자리>.json)와 함께 main에 병합되면,
+# 같은 커밋의 apply 워크플로(apply.yml)가 끝나기를 기다렸다가 ops-gate App으로 ops-exec follow-notify를 부른다.
+# ops-gate는 알림만 보낸다(12-17 결정 A). 실행해도 되는지(요청서 확인 코드·main·기한·DNS 반영 기록)는 ops-exec ops-run이 다시 판정한다.
+# 이 워크플로는 AWS 역할·환경·쓰기 권한이 없다. 다시 실행(run_attempt>1)은 알리지 않는다.
+name: 후속 작업 알림
+run-name: followup ${{ github.sha }}
+
+on:
+  push:
+    branches: [main]
+    paths: ['ops/requests/**']
+
+permissions: {}
+
+jobs:
+  wait:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340   # 60초 × 330번 + 여유(GitHub 호스트 러너 job 한도 6시간 안)
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      request_id: ${{ steps.wait.outputs.request_id }}
+      apply_run: ${{ steps.wait.outputs.apply_run }}
+      phase: ${{ steps.wait.outputs.phase }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # 버전 6
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: ops
+          persist-credentials: false
+      - name: 새 요청서 찾기 → 같은 커밋의 apply run 끝나기 기다리기
+        id: wait
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+        run: python3 -I ops/checks/followup.py wait --sha "$GITHUB_SHA" --before "$BEFORE"
+
+  notify:
+    needs: wait
+    if: needs.wait.outputs.request_id != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: 다시 실행 거절
+        env:
+          ATTEMPT: ${{ github.run_attempt }}
+        run: '[ "$ATTEMPT" = "1" ] || { echo "::error::다시 실행은 알리지 않는다"; exit 1; }'
+      - name: ops-gate 토큰(ops-exec actions 쓰기만)
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.OPS_GATE_CLIENT_ID }}
+          private-key: ${{ secrets.OPS_GATE_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ops-exec
+          permission-actions: write
+      - name: ops-exec follow-notify
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          OWNER: ${{ github.repository_owner }}
+          RID: ${{ needs.wait.outputs.request_id }}
+          APPLY_RUN: ${{ needs.wait.outputs.apply_run }}
+          PHASE: ${{ needs.wait.outputs.phase }}
+        run: >-
+          gh workflow run follow-notify.yml -R "$OWNER/ops-exec" --ref main -f request_id="$RID" -f sha="$GITHUB_SHA"
+          -f apply_run="$APPLY_RUN" -f phase="$PHASE"
