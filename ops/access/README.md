@@ -47,6 +47,7 @@ IAM은 SG까지만 묶고 포트·CIDR은 묶지 못한다(EC2 서비스 권한 
 | bastion 역할 | 규칙 조회, bastion SG 규칙 삭제, 요청 번호별 공개키 읽기(`/ops/access/key/*`). IP 등록 값은 못 읽는다 |
 | access-apply 호출 역할 | main의 `access-apply.yml`이 `access-apply` 환경 승인 뒤에만 맡음. 부여 함수 호출 하나 |
 | ops-exec 역할 둘(6-2c) | 비공개 ops-exec main의 workflow 하나씩에만 묶는다(환경 없음). `access`(`ops-access.yml`): IP·공개키 등록(`/ops/access/ip/*` 쓰기), 규칙 조회. `sweep`(`ops-sweep.yml`): 규칙 조회, bastion SG 규칙 삭제(승인 기록 대조, fail-closed), 실패 큐 비우기, `/ops/access/used`·`/ops/access/key` 목록·삭제. 둘 다 규칙 추가·예약·등록 값 읽기 없음. 단 규칙 조회로 부여 규칙의 CIDR(요청자 IP)은 보이므로(자원 단위 권한 없음), ops-exec 코드는 규칙 id·태그만 쓰고 CIDR을 기록·출력하지 않는다. 두 workflow에는 `workflow_call`을 두지 않는다(다른 workflow가 같은 `job_workflow_ref`로 역할을 얻지 못하게) |
+| 접속 정보(6-2c-3) | bastion을 켤 때만 SSM `/ops/access/endpoint`(String, 비밀 아님)에 `{"bastion": EC2 공개 DNS 이름, "db": {"primary", "replica"}}`를 쓴다. `db`는 sshd `PermitOpen`과 글자까지 같은 `rds_hosts`(순서 [기본, 읽기 복제본]). ops-exec access 역할만 이 파라미터 하나를 읽는다(`ReadEndpoint`). 등록 전에 없으면(bastion 꺼짐) IP를 등록하지 않고 거절하고, 부여 확인 때 결과 표지에 실어 Hermes가 결과물의 접속 명령(`ssh -N -L 5432:<DB 주소>:5432 op-xxxxxxxx@<bastion>`)에 쓴다. IP가 아니라 이름인 까닭: ops-agent·ops-exec가 IPv4 모양을 모두 가린다. bastion을 끄면 함께 지워져 낡은 주소가 남지 않는다 |
 | 실패 큐·알람 | 예약이 재시도까지 실패하면 SQS로 간다. 새 메시지가 들어올 때마다 CloudWatch 알람이 울린다(`NumberOfMessagesSent`, 1분 지표를 15분 창으로). 규칙이 이미 지워진 뒤의 예약(부여 되돌리기, 타이머가 먼저 지움)도 NotFound로 여기 오며 무해하다. 알림 대상은 비어 있고 6-2c ops-sweep이 큐를 비우며 가른다 |
 
 세 역할(부여 함수·예약·bastion)은 모두 `ec2:ModifySecurityGroupRules`·설명 바꾸기·태그 지우기와 생성 때 밖의 `ec2:CreateTags`를 거부한다. 계정 전체는 SCP가 없어 막지 못하므로, 다른 주체가 바꾼 규칙은 타이머·ops-sweep이 내용으로 걸러낸다.

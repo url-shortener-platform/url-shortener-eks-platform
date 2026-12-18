@@ -47,3 +47,8 @@ output "ops_exec_role_arns" {
   description = "ops-exec 역할 두 개(access: ops-access.yml, sweep: ops-sweep.yml). 비밀이 아니다(ops-exec 저장소 변수, 6-2c)"
   value       = { for k, r in aws_iam_role.ops_exec : k => r.arn }
 }
+
+output "endpoint_parameter_name" {
+  description = "접속 정보 SSM 파라미터(bastion 공개 DNS 이름·DB 주소, 비밀 아님). bastion을 켤 때만 있다(6-2c-3)"
+  value       = try(aws_ssm_parameter.endpoint[0].name, null)
+}
