@@ -3,10 +3,10 @@
 # 1분 타이머(ops/access/bastion_timer.py)가 근거 없는 규칙을 지우고, 살아 있는 규칙 없는 요청 계정을 잠그고 세션을 끊는다.
 # 관리 입구(키 쌍·SSM 세션)는 두지 않는다. 고칠 일이 있으면 끄고 다시 켠다.
 
-# bastion 역할: 자기 SG 규칙의 조회·삭제만(결정 3 수정).
+# bastion 역할: 자기 SG 규칙의 조회·삭제(결정 3 수정)와 요청 번호별 공개키 읽기(6-2c). IP 등록 값은 못 읽는다.
 resource "aws_iam_role" "bastion" {
   name        = "${var.name_prefix}-access-bastion"
-  description = "ops access bastion timer: read and revoke rules of its own SG only"
+  description = "ops access bastion timer: read and revoke rules of its own SG, read per-request public keys"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
@@ -34,6 +34,12 @@ resource "aws_iam_role_policy" "bastion" {
         Effect   = "Allow"
         Action   = "ec2:RevokeSecurityGroupIngress"
         Resource = local.sg_arn
+      },
+      {
+        Sid      = "ReadRequestKeys"
+        Effect   = "Allow"
+        Action   = "ssm:GetParameter"
+        Resource = "${local.param_arn}/ops/access/key/*"
       },
     ], local.guard_statements)
   })

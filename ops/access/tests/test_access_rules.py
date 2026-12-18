@@ -1,4 +1,5 @@
 """접근 규칙 공통 판정 시험(네트워크 없음, ops-agent 6단계-2a)."""
+import base64
 import datetime as dt
 import sys
 import unittest
@@ -35,18 +36,37 @@ class CidrTest(unittest.TestCase):
         self.assertEqual(ar.mask_ips('peer: 8.8.8.8/32, TCP 22 (8.8.8.8)'), "peer: <ip>, TCP 22 (<ip>)")
 
 
+KEY = "ssh-ed25519 " + base64.b64encode(ar.KEY_BLOB_HEAD + bytes(range(32))).decode()
+
+
+class KeyTest(unittest.TestCase):
+    def test_accepts_one_ed25519_line_and_drops_comment(self):
+        self.assertEqual(ar.ssh_key(KEY), KEY)
+        self.assertEqual(ar.ssh_key(KEY + " jh@laptop (work)"), KEY)
+        self.assertRegex(ar.key_fp(KEY), r"^SHA256:[A-Za-z0-9+/]{43}$")
+
+    def test_rejects_other_shapes(self):
+        body = KEY.split()[1]
+        wrong_type = base64.b64encode(b"\x00\x00\x00\x0bssh-ed25518" + ar.KEY_BLOB_HEAD[15:] + bytes(32)).decode()
+        for bad in [None, 5, "", "ssh-rsa " + body, 'command="sh" ' + KEY, "restrict " + KEY, KEY + "\n" + KEY,
+                    "\n" + KEY, " " + KEY, KEY[:-1], KEY + "=", "ssh-ed25519 " + wrong_type, "ssh-ed25519  " + body,
+                    KEY + " " + "x" * 201, KEY + " \x07"]:
+            self.assertIsNone(ar.ssh_key(bad), repr(bad)[:60])
+
+
 class CodeTest(unittest.TestCase):
     def test_code_changes_with_every_field_and_salt(self):
-        h = ar.ip_hash("a" * 32, IP)
-        base = ar.confirm_code("op-0123abcd", "jh-home", 60, "2026-12-18T06:30:00Z", h, 3)
+        h, fp = ar.ip_hash("a" * 32, IP), ar.key_fp(KEY)
+        base = ar.confirm_code("op-0123abcd", "jh-home", 60, "2026-12-18T06:30:00Z", h, 3, fp)
         self.assertRegex(base, r"^[0-9a-f]{12}$")
-        self.assertEqual(base, ar.confirm_code("op-0123abcd", "jh-home", 60, "2026-12-18T06:30:00Z", h, 3))
-        variants = [("op-0123abce", "jh-home", 60, "2026-12-18T06:30:00Z", h, 3),
-                    ("op-0123abcd", "jh-work", 60, "2026-12-18T06:30:00Z", h, 3),
-                    ("op-0123abcd", "jh-home", 61, "2026-12-18T06:30:00Z", h, 3),
-                    ("op-0123abcd", "jh-home", 60, "2026-12-18T06:31:00Z", h, 3),
-                    ("op-0123abcd", "jh-home", 60, "2026-12-18T06:30:00Z", ar.ip_hash("b" * 32, IP), 3),
-                    ("op-0123abcd", "jh-home", 60, "2026-12-18T06:30:00Z", h, 4)]
+        self.assertEqual(base, ar.confirm_code("op-0123abcd", "jh-home", 60, "2026-12-18T06:30:00Z", h, 3, fp))
+        variants = [("op-0123abce", "jh-home", 60, "2026-12-18T06:30:00Z", h, 3, fp),
+                    ("op-0123abcd", "jh-work", 60, "2026-12-18T06:30:00Z", h, 3, fp),
+                    ("op-0123abcd", "jh-home", 61, "2026-12-18T06:30:00Z", h, 3, fp),
+                    ("op-0123abcd", "jh-home", 60, "2026-12-18T06:31:00Z", h, 3, fp),
+                    ("op-0123abcd", "jh-home", 60, "2026-12-18T06:30:00Z", ar.ip_hash("b" * 32, IP), 3, fp),
+                    ("op-0123abcd", "jh-home", 60, "2026-12-18T06:30:00Z", h, 4, fp),
+                    ("op-0123abcd", "jh-home", 60, "2026-12-18T06:30:00Z", h, 3, "SHA256:other")]
         for v in variants:
             self.assertNotEqual(base, ar.confirm_code(*v), v)
 

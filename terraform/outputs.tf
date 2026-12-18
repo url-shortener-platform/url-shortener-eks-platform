@@ -126,3 +126,8 @@ output "access_revoke_alarm_name" {
   description = "회수 실패 알람 이름"
   value       = module.access.revoke_alarm_name
 }
+
+output "access_ops_exec_role_arns" {
+  description = "ops-exec 역할(access: ops-access.yml, sweep: ops-sweep.yml). ops-exec 저장소 변수에 넣는다(6-2c)"
+  value       = module.access.ops_exec_role_arns
+}

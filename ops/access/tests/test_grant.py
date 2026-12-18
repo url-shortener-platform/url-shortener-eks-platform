@@ -1,4 +1,5 @@
 """접근 부여 함수 시험(가짜 AWS, 네트워크 없음, ops-agent 6단계-2a)."""
+import base64
 import datetime as dt
 import json
 import sys
@@ -12,6 +13,8 @@ import grant as g  # noqa: E402
 NOW = dt.datetime(2026, 12, 18, 6, 0, 0, 500000, tzinfo=dt.timezone.utc)
 IP, SALT, RID, ALIAS = "8.8.8.8/32", "c0ffee" * 6, "op-0123abcd", "jh-home"
 NOT_AFTER = "2026-12-18T06:30:00Z"
+KEY = "ssh-ed25519 " + base64.b64encode(ar.KEY_BLOB_HEAD + bytes(range(32))).decode()
+KEY2 = "ssh-ed25519 " + base64.b64encode(ar.KEY_BLOB_HEAD + bytes(range(1, 33))).decode()
 CFG = {"group_id": "sg-bastion", "schedule_group": "ops-access", "schedule_role_arn": "arn:role/sched", "dlq_arn": "arn:sqs/dlq"}
 
 
@@ -23,8 +26,14 @@ def grant_(*a):
     return g.grant(*a, sleep=SLEPT.append)
 
 
-def code(minutes=60, version=3, salt=SALT, cidr=IP, not_after=NOT_AFTER, alias=ALIAS, rid=RID):
-    return ar.confirm_code(rid, alias, minutes, not_after, ar.ip_hash(salt, cidr), version)
+def code(minutes=60, version=3, salt=SALT, cidr=IP, not_after=NOT_AFTER, alias=ALIAS, rid=RID, key=KEY):
+    return ar.confirm_code(rid, alias, minutes, not_after, ar.ip_hash(salt, cidr), version, ar.key_fp(key))
+
+
+def reg(**kw):
+    v = {"cidr": IP, "salt": SALT, "key": KEY + " jh@laptop"}
+    v.update(kw)
+    return json.dumps({k: x for k, x in v.items() if x is not None})
 
 
 def event(**kw):
@@ -35,9 +44,9 @@ def event(**kw):
 
 class FakeAws:
     def __init__(self, value=None, version=3):
-        self.value = json.dumps({"cidr": IP, "salt": SALT}) if value is None else value
+        self.value = reg() if value is None else value
         self.version = version
-        self.calls, self.used, self.rules, self.schedules = [], set(), {}, {}
+        self.calls, self.used, self.rules, self.schedules, self.keys = [], set(), {}, {}, {}
         self.fail = {}
         self.tamper = None
         self.describe_none = 0
@@ -59,6 +68,13 @@ class FakeAws:
             return False
         self.used.add(rid)
         self.claim_body = body
+        return True
+
+    def put_key(self, rid, body):
+        self._maybe_fail("put_key")
+        if rid in self.keys:
+            return False
+        self.keys[rid] = json.loads(body)
         return True
 
     def authorize(self, gid, cidr, desc, tags):
@@ -101,8 +117,12 @@ class GrantTest(unittest.TestCase):
         aws = FakeAws()
         res = grant_(event(), aws, NOW, CFG)
         self.assertEqual(res["outcome"], "granted", res)
-        self.assertEqual(aws.calls, ["get_ip", "claim", "authorize", "create_schedule", "describe_rule"])
+        self.assertEqual(aws.calls, ["get_ip", "claim", "put_key", "authorize", "create_schedule", "describe_rule"])
         self.assertEqual(res["expires"], "2026-12-18T07:00:00Z")
+        # 공개키는 주석을 버린 정규형으로, 규칙 만료와 같은 만료를 붙여 요청 번호별로 옮겨 쓴다(타이머가 대조)
+        self.assertEqual(aws.keys, {RID: {"rid": RID, "key": KEY, "expires": "2026-12-18T07:00:00Z"}})
+        self.assertEqual(res["key_fp"], ar.key_fp(KEY))
+        self.assertNotIn(KEY.split()[1], json.dumps(res))
         rule = aws.rules[res["rule_id"]]
         tags = ar.tag_map(rule)
         self.assertEqual(tags, {"ops:managed": "access", "ops:rid": RID, "ops:created": "2026-12-18T06:00:00Z",
@@ -134,15 +154,22 @@ class GrantTest(unittest.TestCase):
         aws = FakeAws(version=4)
         res = grant_(event(), aws, NOW, CFG)
         self.assertEqual((res["outcome"], res["check"]), ("refused", "ip_version"))
-        aws = FakeAws(value=json.dumps({"cidr": "8.8.4.4/32", "salt": SALT}))
+        aws = FakeAws(value=reg(cidr="8.8.4.4/32"))
         res = grant_(event(), aws, NOW, CFG)
         self.assertEqual((res["outcome"], res["check"]), ("refused", "code"))
         self.assertEqual(aws.rules, {})
 
+    def test_key_changed_after_approval_is_refused(self):
+        aws = FakeAws(value=reg(key=KEY2))
+        res = grant_(event(), aws, NOW, CFG)
+        self.assertEqual((res["outcome"], res["check"]), ("refused", "code"))
+        self.assertEqual((aws.rules, aws.keys), ({}, {}))
+        self.assertEqual(grant_(event(code=code(key=KEY2)), FakeAws(value=reg(key=KEY2)), NOW, CFG)["outcome"], "granted")
+
     def test_bad_registered_values_refused(self):
-        for value in ["missing", "not json", json.dumps([IP]), json.dumps({"cidr": "10.0.0.1/32", "salt": SALT}),
-                      json.dumps({"cidr": "8.8.8.0/24", "salt": SALT}), json.dumps({"cidr": IP}),
-                      json.dumps({"cidr": IP, "salt": "short"})]:
+        for value in ["missing", "not json", json.dumps([IP]), reg(cidr="10.0.0.1/32"), reg(cidr="8.8.8.0/24"),
+                      reg(salt=None), reg(salt="short"), reg(key=None), reg(key="ssh-rsa AAAAB3NzaC1yc2E"),
+                      reg(key='command="sh" ' + KEY), reg(key=KEY + "\nssh-ed25519 x"), reg(key=KEY[:-4] + "AAAA"), reg(key=5)]:
             aws = FakeAws(value=value)
             res = grant_(event(), aws, NOW, CFG)
             self.assertEqual(res["outcome"], "refused", value)
@@ -162,6 +189,18 @@ class GrantTest(unittest.TestCase):
         res = grant_(event(), aws, NOW, CFG)
         self.assertEqual((res["outcome"], res["check"]), ("refused", "rid"))
         self.assertEqual(len(aws.rules), 1)
+
+    def test_key_write_failure_creates_no_rule(self):
+        aws = FakeAws()
+        aws.fail["put_key"] = FakeError("AccessDeniedException")
+        res = grant_(event(), aws, NOW, CFG)
+        self.assertEqual((res["outcome"], res["step"], res["rule_left"]), ("failed", "key", False))
+        self.assertNotIn("authorize", aws.calls)
+        aws = FakeAws()
+        aws.keys[RID] = {"rid": RID}  # 다른 경로로 미리 쓴 키: 덮어쓰지 않고 규칙도 만들지 않는다
+        res = grant_(event(), aws, NOW, CFG)
+        self.assertEqual((res["outcome"], res["step"]), ("failed", "key"))
+        self.assertEqual((aws.rules, aws.keys[RID]), ({}, {"rid": RID}))
 
     def test_claim_error_refuses(self):
         aws = FakeAws()
@@ -299,7 +338,7 @@ class GrantTest(unittest.TestCase):
 
     def test_results_carry_only_error_codes(self):
         secret = "User: arn:aws:sts::123456789012:assumed-role/fn/x is not authorized; peer 8.8.8.8/32"
-        for step in ["get_ip", "claim", "authorize", "create_schedule"]:
+        for step in ["get_ip", "claim", "put_key", "authorize", "create_schedule"]:
             aws = FakeAws()
             aws.fail[step] = FakeError("UnauthorizedOperation", secret)
             res = grant_(event(), aws, NOW, CFG)
@@ -346,6 +385,8 @@ class Boto3AwsTest(unittest.TestCase):
         self.assertEqual(ssm.calls[0], ("get_parameter", {"Name": "/ops/access/ip/jh-home", "WithDecryption": True}))
         self.assertTrue(aws.claim(RID, "{}"))
         self.assertEqual(ssm.calls[1][1], {"Name": "/ops/access/used/op-0123abcd", "Value": "{}", "Type": "String", "Overwrite": False})
+        self.assertTrue(aws.put_key(RID, "{}"))
+        self.assertEqual(ssm.calls[2][1], {"Name": "/ops/access/key/op-0123abcd", "Value": "{}", "Type": "String", "Overwrite": False})
         self.assertEqual(aws.authorize("sg-b", IP, "ops access x", {"ops:rid": RID}), "sgr-9")
         perm = ec2.calls[0][1]
         self.assertEqual(perm["IpPermissions"], [{"IpProtocol": "tcp", "FromPort": 22, "ToPort": 22,
@@ -380,6 +421,7 @@ class Boto3AwsTest(unittest.TestCase):
         with self.assertRaises(LookupError):
             aws.get_ip(ALIAS)
         self.assertFalse(aws.claim(RID, "{}"))
+        self.assertFalse(aws.put_key(RID, "{}"))
         aws.revoke("sg-b", "sgr-9")
         aws.delete_schedule("ops-access", "x")
         with self.assertRaises(FakeError):

@@ -68,6 +68,7 @@ write_files:
     permissions: "0755"
     content: |
       #!/bin/sh
+      rm -f /etc/ssh/authorized_keys/op-*
       getent passwd | cut -d: -f1 | grep -E '^op-[0-9a-f]{8}$' | while read -r u; do
         usermod --lock --expiredate 1 "$u"
         pkill -KILL -u "$u"

@@ -17,9 +17,9 @@ data "archive_file" "grant" {
   }
 }
 
-resource "aws_cloudwatch_log_group" "grant" {
-  name              = "/aws/lambda/${local.function_name}"
-  retention_in_days = var.log_retention_days
+# 로그 그룹은 상시 root(terraform/github-oidc)에 있다(6-2c 결정 A). 없으면 plan이 여기서 멈춘다(그 root를 먼저 apply).
+data "aws_cloudwatch_log_group" "grant" {
+  name = var.grant_log_group_name
 }
 
 resource "aws_iam_role" "grant" {
@@ -45,7 +45,7 @@ resource "aws_iam_role_policy" "grant" {
         Sid      = "WriteOwnLogs"
         Effect   = "Allow"
         Action   = ["logs:CreateLogStream", "logs:PutLogEvents"]
-        Resource = "${aws_cloudwatch_log_group.grant.arn}:*"
+        Resource = "${data.aws_cloudwatch_log_group.grant.arn}:*"
       },
       {
         # SecureString은 AWS 관리 키(aws/ssm)로 암호화한다. 그 키는 이 계정에서 SSM 경유 사용을 허용하므로
@@ -61,6 +61,14 @@ resource "aws_iam_role_policy" "grant" {
         Effect    = "Allow"
         Action    = "ssm:PutParameter"
         Resource  = "${local.param_arn}/ops/access/used/*"
+        Condition = { StringEquals = { "ssm:Overwrite" = "false" } }
+      },
+      {
+        # 요청 번호별 공개키(6-2c). bastion 타이머가 이 값으로 계정을 만든다. 덮어쓰기 금지.
+        Sid       = "HandOverKeyOnce"
+        Effect    = "Allow"
+        Action    = "ssm:PutParameter"
+        Resource  = "${local.param_arn}/ops/access/key/*"
         Condition = { StringEquals = { "ssm:Overwrite" = "false" } }
       },
       {
@@ -126,6 +134,11 @@ resource "aws_lambda_function" "grant" {
   filename         = data.archive_file.grant.output_path
   source_code_hash = data.archive_file.grant.output_base64sha256
 
+  logging_config {
+    log_format = "Text"
+    log_group  = data.aws_cloudwatch_log_group.grant.name
+  }
+
   environment {
     variables = {
       ACCESS_SG_ID             = aws_security_group.bastion.id
@@ -135,7 +148,7 @@ resource "aws_lambda_function" "grant" {
     }
   }
 
-  depends_on = [aws_iam_role_policy.grant, aws_cloudwatch_log_group.grant]
+  depends_on = [aws_iam_role_policy.grant]
 }
 
 # ---------- access-apply 호출 역할 ----------

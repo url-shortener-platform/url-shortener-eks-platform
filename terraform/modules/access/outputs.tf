@@ -42,3 +42,8 @@ output "bastion_user_data" {
   description = "bastion cloud-init 원문(gzip 전). 시험·검토용이며 비밀값은 없다(SG id, 리전, RDS 주소, 타이머 코드)"
   value       = local.bastion_user_data
 }
+
+output "ops_exec_role_arns" {
+  description = "ops-exec 역할 두 개(access: ops-access.yml, sweep: ops-sweep.yml). 비밀이 아니다(ops-exec 저장소 변수, 6-2c)"
+  value       = { for k, r in aws_iam_role.ops_exec : k => r.arn }
+}
