@@ -104,14 +104,49 @@ variable "schedule_group_name" {
   default     = "ops-access"
 }
 
-variable "log_retention_days" {
-  description = "부여 함수 로그 보관 일수(접근 부여 감사 기록)"
-  type        = number
-  default     = 90
+variable "grant_log_group_name" {
+  description = "부여 함수 로그 그룹. 상시 root(terraform/github-oidc)가 만든다: 핵심 인프라를 끄고 켜도 감사 기록이 남게(6-2c 결정 A)"
+  type        = string
+  default     = "/ops/access/grant"
+
+  validation {
+    condition     = can(regex("^/ops/access/[a-z-]+$", var.grant_log_group_name))
+    error_message = "로그 그룹은 /ops/access/ 아래 이름이어야 합니다."
+  }
 }
 
 variable "alarm_actions" {
   description = "회수 실패(실패 큐에 메시지) 알람의 알림 대상 ARN. 비면 알람 상태만 남고 ops-sweep이 읽는다(6-2c)"
   type        = list(string)
   default     = []
+}
+
+# ---------- ops-exec(비공개) 역할 두 개(6-2c) ----------
+# ops-exec에는 환경 승인이 없다. 그래서 IP 등록(승인 전 자동)과 결과 확인, fail-closed 회수·정리만 준다.
+# 규칙 추가 권한은 없다(부여 함수만). 각 역할은 ops-exec main의 workflow 파일 하나에만 묶는다.
+variable "ops_exec_repository" {
+  description = "ops-exec 저장소 owner/repo(job_workflow_ref 앞부분)"
+  type        = string
+}
+
+variable "ops_exec_repo_path" {
+  description = "ops-exec OIDC sub 앞부분의 owner@id/repo@id(저장소 sub 형식이 고정 형식이다)"
+  type        = string
+}
+
+variable "ops_exec_repo_id" {
+  description = "ops-exec 저장소 숫자 ID"
+  type        = string
+}
+
+variable "ops_exec_access_workflow" {
+  description = "IP·공개키 등록과 부여 결과 확인을 하는 ops-exec workflow"
+  type        = string
+  default     = ".github/workflows/ops-access.yml"
+}
+
+variable "ops_exec_sweep_workflow" {
+  description = "승인 기록 대조·실패 큐 비우기·표지 정리를 하는 ops-exec workflow"
+  type        = string
+  default     = ".github/workflows/ops-sweep.yml"
 }

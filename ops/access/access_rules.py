@@ -4,8 +4,12 @@
 - 확인 코드: 승인 카드·게이트 run 이름·부여 함수가 같은 값을 계산해야 규칙을 만든다(ops-run의 digest와 같은 방식).
   IP는 salt와 함께 해시한다. IPv4는 2^32개뿐이라 salt 없는 해시는 공개 run 이름의 코드로 역산된다.
 - 규칙 판정(fail-closed): 남겨 둘 근거가 모두 맞을 때만 남기고, 하나라도 어긋나면 지운다.
+- 공개키(6-2c, 사용자 결정 A): 요청자의 ed25519 공개키는 IP 등록 값에 함께 있고, 확인 코드에 지문이 들어간다.
+  부여 함수가 요청 번호별로 /ops/access/key/<rid>에 옮겨 쓰고, bastion 타이머는 살아 있는 규칙의 요청만 계정을 만든다.
 Python 3.9 호환(bastion Amazon Linux 2023 기본 python3), 표준 라이브러리만 쓴다. 어떤 결과 문구에도 IP를 넣지 않는다.
 """
+import base64
+import binascii
 import datetime as dt
 import hashlib
 import ipaddress
@@ -13,12 +17,15 @@ import json
 import re
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-RID_RE = re.compile(r"^op-[0-9a-f]{8}$")
-ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
-CODE_RE = re.compile(r"^[0-9a-f]{12}$")
-RUN_RE = re.compile(r"^[1-9][0-9]{0,19}$")
-SALT_RE = re.compile(r"^[0-9a-f]{32,128}$")
-TIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+RID_RE = re.compile(r"^op-[0-9a-f]{8}\Z")
+ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}\Z")
+CODE_RE = re.compile(r"^[0-9a-f]{12}\Z")
+RUN_RE = re.compile(r"^[1-9][0-9]{0,19}\Z")
+SALT_RE = re.compile(r"^[0-9a-f]{32,128}\Z")
+TIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
+# ed25519 공개키 한 줄(base64 68자 = 51바이트). 뒤의 주석은 받되 버린다. 옵션·다른 종류·여러 줄은 받지 않는다.
+KEY_RE = re.compile(r"^ssh-ed25519 ([A-Za-z0-9+/]{68})(?: [ -~]{0,200})?\Z")
+KEY_BLOB_HEAD = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20"
 IPV4_TOKEN_RE = re.compile(r"\d{1,3}(?:\.\d{1,3}){3}(?:/\d{1,2})?")
 
 PORT = 22
@@ -36,6 +43,8 @@ MANAGED_CORE = "core"
 
 IP_PARAM_PREFIX = "/ops/access/ip/"
 USED_PARAM_PREFIX = "/ops/access/used/"
+KEY_PARAM_PREFIX = "/ops/access/key/"
+ACCOUNT_GROUP = "ops-access"
 SCHEDULE_PREFIX = "ops-access-"
 
 
@@ -72,14 +81,36 @@ def public_cidr(value: Any) -> Optional[str]:
     return value
 
 
+def ssh_key(value: Any) -> Optional[str]:
+    """ed25519 공개키 한 줄을 정규형 'ssh-ed25519 <base64>'로. 주석은 버린다. 형식·종류·길이가 다르면 None."""
+    if not isinstance(value, str):
+        return None
+    m = KEY_RE.match(value)
+    if not m:
+        return None
+    try:
+        blob = base64.b64decode(m.group(1), validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    if len(blob) != len(KEY_BLOB_HEAD) + 32 or not blob.startswith(KEY_BLOB_HEAD):
+        return None
+    return "ssh-ed25519 " + m.group(1)
+
+
+def key_fp(key: str) -> str:
+    """OpenSSH와 같은 지문(SHA256:<base64, = 없음>). 승인 카드에 보이고 확인 코드에 들어간다."""
+    blob = base64.b64decode(key.split(" ")[1])
+    return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode("ascii").rstrip("=")
+
+
 def ip_hash(salt: str, cidr: str) -> str:
     return hashlib.sha256((salt + cidr).encode("utf-8")).hexdigest()
 
 
-def confirm_code(rid: str, alias: str, minutes: int, not_after: str, ip_sha: str, ip_version: int) -> str:
-    """승인 대상의 확인 코드. 승인 뒤 IP를 다시 등록하면(값·버전이 바뀌면) 달라진다."""
+def confirm_code(rid: str, alias: str, minutes: int, not_after: str, ip_sha: str, ip_version: int, fp: str) -> str:
+    """승인 대상의 확인 코드. 승인 뒤 IP·공개키를 다시 등록하면(값·버전이 바뀌면) 달라진다."""
     raw = json.dumps({"rid": rid, "alias": alias, "minutes": minutes, "not_after": not_after,
-                      "ip_hash": ip_sha, "ip_version": ip_version}, sort_keys=True, separators=(",", ":"))
+                      "ip_hash": ip_sha, "ip_version": ip_version, "key_fp": fp}, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
 
 

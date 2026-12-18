@@ -1,4 +1,5 @@
 """bastion 1분 타이머 시험(가짜 AWS·가짜 계정, 네트워크 없음, ops-agent 6단계-2a)."""
+import base64
 import datetime as dt
 import json
 import os
@@ -13,6 +14,12 @@ import access_rules as ar  # noqa: E402
 import bastion_timer as bt  # noqa: E402
 
 NOW = dt.datetime(2026, 12, 18, 6, 0, 0, tzinfo=dt.timezone.utc)
+KEY = "ssh-ed25519 " + base64.b64encode(ar.KEY_BLOB_HEAD + bytes(range(32))).decode()
+EXP50 = "2026-12-18T06:50:00Z"  # rule()의 기본 만료(minutes_left=50)
+
+
+def key_rec(rid, expires=EXP50, key=KEY):
+    return json.dumps({"rid": rid, "key": key, "expires": expires})
 
 
 def rule(rule_id, rid="op-0123abcd", minutes_left=50, **kw):
@@ -27,6 +34,13 @@ def rule(rule_id, rid="op-0123abcd", minutes_left=50, **kw):
 class FakeAws:
     def __init__(self, rules, fail_list=None, fail_revoke=()):
         self.rules, self.fail_list, self.fail_revoke, self.revoked = list(rules), fail_list, set(fail_revoke), []
+        self.keys, self.key_calls = {}, []
+
+    def get_key(self, rid):
+        self.key_calls.append(rid)
+        if rid not in self.keys:
+            raise RuntimeError("aws ssm get-parameter 실패(254): ParameterNotFound")
+        return self.keys[rid]
 
     def list_rules(self, gid):
         if self.fail_list:
@@ -41,9 +55,15 @@ class FakeAws:
 
 class FakeLocal:
     def __init__(self, accounts, already_locked=()):
-        self.accounts, self.already, self.locked = list(accounts), set(already_locked), []
+        self.accounts, self.already, self.locked, self.created = list(accounts), set(already_locked), [], []
+        self.fail_list = None
+
+    def create(self, name, key, expires):
+        self.created.append((name, key, expires))
 
     def list_accounts(self):
+        if self.fail_list:
+            raise self.fail_list
         return [a for a in self.accounts if ar.RID_RE.match(a)]
 
     def lock(self, name):
@@ -152,6 +172,65 @@ class RunOnceTest(unittest.TestCase):
         bt.run_once(aws, FakeLocal([]), "sg-b", NOW, self.state)
         self.assertEqual(aws.revoked, ["sgr-mon"])
 
+    def test_creates_account_only_for_live_grant_with_matching_key(self):
+        aws = FakeAws([rule("sgr-ok"), rule("sgr-2", rid="op-aaaabbbb"), rule("sgr-old", rid="op-eeeeffff", minutes_left=0)])
+        aws.keys = {"op-0123abcd": key_rec("op-0123abcd"), "op-aaaabbbb": key_rec("op-aaaabbbb"),
+                    "op-eeeeffff": key_rec("op-eeeeffff")}
+        local = FakeLocal(["op-aaaabbbb"], already_locked={"op-aaaabbbb"})
+        rep = bt.run_once(aws, local, "sg-b", NOW, self.state)
+        self.assertEqual(local.created, [("op-0123abcd", KEY, EXP50)])  # 만료 규칙(op-eeeeffff)·이미 있는 계정은 안 만듦
+        self.assertEqual((rep["created"], rep["create_errors"], aws.key_calls), (["op-0123abcd"], [], ["op-0123abcd"]))
+        self.assertEqual(local.locked, [])  # 이미 있는 계정은 다시 열지도 잠그지도 않는다(살아 있는 규칙)
+
+    def test_key_record_must_match_rule(self):
+        cases = {"만료 다름": key_rec("op-0123abcd", expires="2026-12-18T09:00:00Z"),
+                 "번호 다름": key_rec("op-aaaabbbb"), "키 아님": key_rec("op-0123abcd", key="ssh-rsa AAAA"),
+                 "옵션 붙은 키": key_rec("op-0123abcd", key='command="sh" ' + KEY), "JSON 아님": "{", "없음": None}
+        for name, body in cases.items():
+            aws = FakeAws([rule("sgr-ok")])
+            if body is not None:
+                aws.keys["op-0123abcd"] = body
+            local = FakeLocal([])
+            rep = bt.run_once(aws, local, "sg-b", NOW, self.state)
+            self.assertEqual(local.created, [], name)
+            self.assertEqual([e["account"] for e in rep["create_errors"]], ["op-0123abcd"], name)
+            self.assertNotIn(KEY.split()[1], json.dumps(rep, ensure_ascii=False), name)
+
+    def test_no_account_created_without_fresh_lookup_or_account_list(self):
+        aws = FakeAws([rule("sgr-ok")])
+        aws.keys["op-0123abcd"] = key_rec("op-0123abcd")
+        bt.run_once(aws, FakeLocal(["op-0123abcd"]), "sg-b", NOW, self.state)  # 상태 저장
+        aws.fail_list = RuntimeError("Throttling")
+        local = FakeLocal([])
+        rep = bt.run_once(aws, local, "sg-b", NOW + dt.timedelta(minutes=1), self.state)
+        self.assertEqual((rep["using"], local.created), ("stored", []))  # 저장된 상태로는 잠그기만 하고 만들지 않는다
+        aws.fail_list = None
+        local = FakeLocal([])
+        local.fail_list = OSError("passwd")
+        rep = bt.run_once(aws, local, "sg-b", NOW, self.state)
+        self.assertEqual(local.created, [])
+        self.assertNotIn("created", rep)
+
+    def test_creates_are_capped_and_budgeted(self):
+        rids = ["op-0000000%d" % i for i in range(5)]
+        aws = FakeAws([rule("sgr-%d" % i, rid=r) for i, r in enumerate(rids)])
+        aws.keys = {r: key_rec(r) for r in rids}
+        local = FakeLocal([])
+        rep = bt.run_once(aws, local, "sg-b", NOW, self.state)
+        self.assertEqual(([c[0] for c in local.created], rep["create_deferred"]), (rids[:3], rids[3:]))
+        ticks = iter([0.0, 1.0, 21.0])
+        local = FakeLocal([])
+        rep = bt.run_once(aws, local, "sg-b", NOW, self.state, clock=lambda: next(ticks), create_limit=20.0)
+        self.assertEqual(([c[0] for c in local.created], rep["create_deferred"]), (rids[:1], rids[1:]))
+
+    def test_no_account_for_grant_about_to_expire(self):
+        aws = FakeAws([rule("sgr-a", rid="op-aaaabbbb", minutes_left=1), rule("sgr-b", rid="op-ccccdddd", minutes_left=3)])
+        aws.keys = {"op-aaaabbbb": key_rec("op-aaaabbbb", "2026-12-18T06:01:00Z"),
+                    "op-ccccdddd": key_rec("op-ccccdddd", "2026-12-18T06:03:00Z")}
+        local = FakeLocal([])
+        bt.run_once(aws, local, "sg-b", NOW, self.state)
+        self.assertEqual([c[0] for c in local.created], ["op-ccccdddd"])
+
     def test_load_config(self):
         path = os.path.join(self.tmp.name, "config.json")
         for body, ok in [(json.dumps({"region": "ap-northeast-2", "group_id": "sg-b", "core_sources": ["sg-mon"]}), True),
@@ -237,7 +316,7 @@ class CliAdapterTest(unittest.TestCase):
                 if cmd[0] == "pkill":
                     return done(0 if cmd[-1] in busy else 1)
                 return done()
-            local = bt.LocalAccounts(run, pw, sh)
+            local = bt.LocalAccounts(run, pw, sh, d)
             self.assertEqual(local.list_accounts(), ["op-0123abcd", "op-aaaabbbb", "op-ccccdddd"])
             self.assertTrue(local.lock("op-0123abcd"))  # '!!' 기본 계정도 만료일을 건다
             self.assertEqual(calls, [["usermod", "--lock", "--expiredate", "1", "op-0123abcd"], ["pkill", "-KILL", "-u", "op-0123abcd"]])
@@ -265,7 +344,7 @@ class CliAdapterTest(unittest.TestCase):
                 calls.append(cmd)
                 return done(3, err="fatal") if cmd[0] == "pkill" else done()
             with self.assertRaises(RuntimeError):
-                bt.LocalAccounts(run, shadow=sh).lock("op-0123abcd")
+                bt.LocalAccounts(run, shadow=sh, keys_dir=d).lock("op-0123abcd")
             self.assertEqual(calls[0][0], "usermod")  # 잠금이 먼저
 
     def test_usermod_failure_still_kills_sessions(self):
@@ -283,13 +362,65 @@ class CliAdapterTest(unittest.TestCase):
                     if mode == "raise":
                         raise subprocess.TimeoutExpired(cmd, 40)
                     return done(0 if mode == "no-shadow" else 6, err="cannot lock /etc/passwd")
-                local = bt.LocalAccounts(run, shadow=sh if mode != "no-shadow" else os.path.join(d, "없음"))
+                local = bt.LocalAccounts(run, shadow=sh if mode != "no-shadow" else os.path.join(d, "없음"), keys_dir=d)
                 if mode == "no-shadow":
                     self.assertTrue(local.lock("op-0123abcd"))  # shadow를 못 읽으면 잠그는 쪽으로
                 else:
                     with self.assertRaises(RuntimeError):
                         local.lock("op-0123abcd")
                 self.assertEqual(calls, ["usermod", "pkill"], mode)
+
+    def test_create_writes_key_then_adds_account(self):
+        with tempfile.TemporaryDirectory() as d:
+            calls = []
+            rc = {"useradd": 0}
+
+            def run(cmd):
+                calls.append(cmd)
+                prog = cmd[2] if cmd[0] == "timeout" else cmd[0]
+                return done(rc.get(prog, 0), err="useradd: user exists")
+            local = bt.LocalAccounts(run, shadow=os.path.join(d, "shadow"), keys_dir=d)
+            local.create("op-0123abcd", KEY, "2026-12-18T23:30:00Z")
+            path = os.path.join(d, "op-0123abcd")
+            with open(path) as f:
+                self.assertEqual(f.read(), 'restrict,port-forwarding,expiry-time="20261218233000" ' + KEY + "\n")
+            self.assertEqual(oct(os.stat(path).st_mode & 0o777), "0o644")
+            self.assertEqual(calls, [["timeout", "10", "useradd", "--no-create-home", "--no-user-group", "--gid", "ops-access", "--shell",
+                                      "/usr/sbin/nologin", "--expiredate", "2026-12-19", "--comment", "ops access", "op-0123abcd"]])
+            rc["useradd"] = 9
+            with self.assertRaises(RuntimeError):
+                local.create("op-aaaabbbb", KEY, EXP50)
+            self.assertFalse(os.path.exists(os.path.join(d, "op-aaaabbbb")))  # 계정이 없으면 키 파일도 남기지 않는다
+            for bad in [("root", KEY, EXP50), ("op-0123abcd", KEY + " c", EXP50), ("op-0123abcd", KEY, "내일")]:
+                with self.assertRaises(ValueError):
+                    local.create(*bad)
+
+    def test_lock_removes_key_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            sh = os.path.join(d, "shadow")
+            with open(sh, "w") as f:
+                f.write("op-0123abcd:!:1:0:99999:7::1:\n")  # 이미 잠김
+            with open(os.path.join(d, "op-0123abcd"), "w") as f:
+                f.write("restrict,port-forwarding " + KEY + "\n")
+            local = bt.LocalAccounts(lambda cmd: done(1), shadow=sh, keys_dir=d)
+            self.assertTrue(local.lock("op-0123abcd"))  # 키 파일을 지웠으므로 바뀜
+            self.assertFalse(os.path.exists(os.path.join(d, "op-0123abcd")))
+            self.assertFalse(local.lock("op-0123abcd"))
+
+    def test_aws_cli_get_key(self):
+        calls = []
+
+        def run(cmd):
+            calls.append(cmd)
+            return done(out=json.dumps({"Parameter": {"Name": "/ops/access/key/op-0123abcd", "Value": "{}"}}))
+        self.assertEqual(bt.AwsCli("r", run).get_key("op-0123abcd"), "{}")
+        self.assertEqual(calls[0][2:6], ["--cli-connect-timeout", "3", "--cli-read-timeout", "5"])
+        self.assertEqual(calls[0][10:], ["ssm", "get-parameter", "--name", "/ops/access/key/op-0123abcd"])
+        with self.assertRaises(ValueError):
+            bt.AwsCli("r", run).get_key("../ip/jh-home")
+        with self.assertRaises(RuntimeError):
+            bt.AwsCli("r", lambda cmd: done(out=json.dumps({"Parameter": {}}))).get_key("op-0123abcd")
+
 
 if __name__ == "__main__":
     unittest.main()

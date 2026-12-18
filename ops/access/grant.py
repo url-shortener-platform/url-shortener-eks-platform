@@ -4,8 +4,10 @@
 넘겨 이 함수를 부른다. IP는 이 함수가 SSM SecureString에서 직접 읽으므로 공개 러너에 들어가지 않는다.
 규칙 추가 권한은 이 함수의 역할에만 둔다(IAM은 포트·CIDR을 묶지 못한다는 문서 확인, 12-18). 그래서 내용 검사를 여기서 한다.
 
-순서: 입력 검사 → SSM에서 IP(salt 포함)·버전 읽기 → 버전·확인 코드 대조 → 요청 번호 1회 표지 → 태그 붙은 규칙 1개
+순서: 입력 검사 → SSM에서 등록 값(IP·salt·공개키)·버전 읽기 → 버전·확인 코드 대조 → 요청 번호 1회 표지
+      → 요청 번호별 공개키(/ops/access/key/<rid>, 덮어쓰기 금지, 6-2c) → 태그 붙은 규칙 1개
       → 회수 1회 예약(못 만들면 규칙 삭제) → 규칙 조회 확인(최종 일관성 지연은 몇 초 다시 봄, 어긋나면 규칙 삭제).
+bastion 타이머는 살아 있는 규칙이 있는 요청 번호만 그 공개키로 계정을 만든다. 공개키 값은 비밀이 아니지만 결과에는 지문만 낸다.
 규칙 생성 호출이 예외로 끝나면 같은 요청 번호 태그의 규칙을 찾아 지운다(응답 유실 뒤 재시도의 Duplicate 등).
 실패 뒤에도 회수 예약은 지우지 않는다: 규칙 삭제가 실패했거나 조회 지연으로 규칙이 남았을 때의 뒷받침이다.
 결과 outcome: granted / refused(아무것도 만들지 않음) / failed(만들다 멈춤, rule_left: False·True·"unknown").
@@ -29,6 +31,10 @@ MIN_LEFT_BEFORE_CLAIM = 60
 MIN_LEFT_BEFORE_CREATE = 45
 CONFIG_ENV = {"group_id": "ACCESS_SG_ID", "schedule_group": "ACCESS_SCHEDULE_GROUP", "schedule_role_arn": "ACCESS_SCHEDULE_ROLE_ARN",
               "dlq_arn": "ACCESS_SCHEDULE_DLQ_ARN"}
+
+
+class NotSecureString(Exception):
+    """등록 값이 SecureString이 아니다(평문 IP). ops-exec 등록 역할의 PutParameter는 형식을 IAM으로 묶지 못한다."""
 
 
 class Refused(Exception):
@@ -88,12 +94,14 @@ def check_event(event: Any, now: dt.datetime) -> Dict[str, Any]:
             "ip_version": version, "not_after": not_after}
 
 
-def read_ip(aws: Any, ev: Dict[str, Any]) -> str:
-    """SSM에서 IP를 읽어 버전·코드를 대조한다. 맞으면 CIDR, 아니면 Refused(문구에 IP 없음)."""
+def read_ip(aws: Any, ev: Dict[str, Any]) -> Tuple[str, str]:
+    """SSM에서 등록 값을 읽어 버전·코드를 대조한다. 맞으면 (CIDR, 공개키), 아니면 Refused(문구에 IP 없음)."""
     try:
         got = aws.get_ip(ev["alias"])
     except LookupError:
         raise Refused("ip", "등록된 IP가 없음")
+    except NotSecureString:
+        raise Refused("ip", "등록 값이 SecureString이 아님")
     except Exception as e:  # noqa: BLE001 - 호출자에게는 오류 코드만 낸다
         _log("get_ip", e)
         raise Refused("ip", "IP 조회 실패: " + _short(e))
@@ -111,10 +119,14 @@ def read_ip(aws: Any, ev: Dict[str, Any]) -> str:
         raise Refused("ip", "등록 값이 공인 IPv4 /32가 아님")
     if not isinstance(salt, str) or not ar.SALT_RE.match(salt):
         raise Refused("ip", "등록 값에 salt가 없음")
-    want = ar.confirm_code(ev["rid"], ev["alias"], ev["minutes"], ev["not_after"], ar.ip_hash(salt, cidr), version)
+    key = ar.ssh_key(data.get("key"))
+    if key is None:
+        raise Refused("key", "등록 값에 ed25519 공개키 한 줄이 없음")
+    want = ar.confirm_code(ev["rid"], ev["alias"], ev["minutes"], ev["not_after"], ar.ip_hash(salt, cidr), version,
+                           ar.key_fp(key))
     if not hmac.compare_digest(want, ev["code"]):
         raise Refused("code", "확인 코드가 다름")
-    return cidr
+    return cidr, key
 
 
 def verify_rule(rule: Optional[Dict[str, Any]], gid: str, cidr: str, tags: Dict[str, str], now: dt.datetime) -> List[str]:
@@ -174,7 +186,7 @@ def grant(event: Any, aws: Any, now: dt.datetime, cfg: Dict[str, str], sleep: Ca
         if any(not cfg.get(k) for k in CONFIG_ENV):
             raise Refused("config", "함수 설정(SG·예약 그룹·예약 역할)이 비어 있음")
         ev = check_event(event, now)
-        cidr = read_ip(aws, ev)
+        cidr, key = read_ip(aws, ev)
     except Refused as r:
         return {"outcome": "refused", "rid": rid, "check": r.check, "reason": r.reason}
     except Exception as e:  # noqa: BLE001
@@ -193,7 +205,15 @@ def grant(event: Any, aws: Any, now: dt.datetime, cfg: Dict[str, str], sleep: Ca
     expires = now + dt.timedelta(minutes=ev["minutes"])
     tags = ar.access_tags(ev["rid"], now, expires, ev["run_id"])
     gid, schedule = cfg["group_id"], ar.SCHEDULE_PREFIX + ev["rid"]
-    base = {"rid": ev["rid"], "expires": ar.utc_text(expires), "schedule": schedule}
+    base = {"rid": ev["rid"], "expires": ar.utc_text(expires), "schedule": schedule, "key_fp": ar.key_fp(key)}
+    try:
+        put = aws.put_key(ev["rid"], json.dumps({"rid": ev["rid"], "key": key, "expires": ar.utc_text(expires)},
+                                                separators=(",", ":")))
+    except Exception as e:  # noqa: BLE001
+        _log("put_key", e)
+        return dict(base, outcome="failed", step="key", reason="공개키 기록 실패(규칙 안 만듦): " + _short(e), rule_left=False)
+    if not put:
+        return dict(base, outcome="failed", step="key", reason="요청 번호의 공개키가 이미 있음(규칙 안 만듦)", rule_left=False)
     if time_left is not None and time_left() < MIN_LEFT_BEFORE_CREATE:
         return {"outcome": "refused", "rid": rid, "check": "time", "reason": "함수 남은 시간 부족(규칙 안 만듦, 요청 번호는 씀)"}
     try:
@@ -254,11 +274,22 @@ class Boto3Aws:
             if _code(e) == "ParameterNotFound":
                 raise LookupError(alias)
             raise
+        if p.get("Type") != "SecureString":
+            raise NotSecureString(alias)
         return p["Value"], int(p["Version"])
 
     def claim(self, rid: str, body: str) -> bool:
         try:
             self.ssm.put_parameter(Name=ar.USED_PARAM_PREFIX + rid, Value=body, Type="String", Overwrite=False)
+        except Exception as e:  # noqa: BLE001
+            if _code(e) == "ParameterAlreadyExists":
+                return False
+            raise
+        return True
+
+    def put_key(self, rid: str, body: str) -> bool:
+        try:
+            self.ssm.put_parameter(Name=ar.KEY_PARAM_PREFIX + rid, Value=body, Type="String", Overwrite=False)
         except Exception as e:  # noqa: BLE001
             if _code(e) == "ParameterAlreadyExists":
                 return False

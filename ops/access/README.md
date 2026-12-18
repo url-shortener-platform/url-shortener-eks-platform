@@ -12,10 +12,13 @@ Slack 요청 하나로 요청자의 공인 IP에서 bastion SSH(tcp 22)를 정�
 ## 부여 함수 순서
 
 1. 입력 검사: 요청 번호 `op-xxxxxxxx`, 별칭, 10~240분, `not_after`(지금 ≤ not_after ≤ 지금+60분), IP 버전, 확인 코드, 게이트 run 번호.
-2. SSM SecureString `/ops/access/ip/<별칭>`에서 `{"cidr", "salt"}`와 버전을 읽는다. 버전이 승인 때와 다르면 거절한다(승인 뒤 IP를 다시 등록함).
-3. 확인 코드 = 정규화 JSON `{rid, alias, minutes, not_after, ip_hash, ip_version}`의 sha256 앞 12자리, `ip_hash` = sha256(salt + CIDR).
-   salt는 IP와 함께 비밀로 둔다. IPv4는 2^32개뿐이라 salt가 없으면 공개 run 이름의 코드로 IP가 역산된다.
+2. SSM SecureString `/ops/access/ip/<별칭>`에서 `{"cidr", "salt", "key"}`와 버전을 읽는다. 버전이 승인 때와 다르면 거절한다(승인 뒤 IP·공개키를 다시 등록함).
+   `key`는 요청자의 ed25519 공개키 한 줄이다(옵션 없음, 주석은 버림). ops-exec가 신원 대응표에서 옮겨 IP와 함께 등록한다(6-2c).
+   등록 값이 SecureString이 아니면(평문 IP) 거절한다. ops-exec 등록 역할의 PutParameter는 형식을 IAM으로 묶지 못하기 때문이다.
+3. 확인 코드 = 정규화 JSON `{rid, alias, minutes, not_after, ip_hash, ip_version, key_fp}`의 sha256 앞 12자리, `ip_hash` = sha256(salt + CIDR),
+   `key_fp` = OpenSSH 지문(`SHA256:…`, 승인 카드에 보인다). salt는 IP와 함께 비밀로 둔다. IPv4는 2^32개뿐이라 salt가 없으면 공개 run 이름의 코드로 IP가 역산된다.
 4. SSM `/ops/access/used/<요청 번호>`를 덮어쓰기 금지로 만든다. 이미 있으면 거절한다(다시 실행 0회).
+4-1. SSM `/ops/access/key/<요청 번호>`에 `{"rid", "key", "expires"}`를 덮어쓰기 금지로 쓴다(6-2c). 못 쓰면 규칙을 만들지 않는다. bastion 타이머가 이 값으로 계정을 만든다.
 5. 규칙 1개(tcp 22, 공인 /32)를 태그 `ops:managed=access`·`ops:rid`·`ops:created`·`ops:expires`(UTC)·`ops:run`과 함께 만든다.
 6. EventBridge Scheduler 1회 예약 `ops-access-<요청 번호>`(그룹 `ops-access`, `at()` UTC, `DELETE`, 범용 대상 EC2 규칙 삭제)을 만든다. 못 만들면 규칙을 지운다.
 7. 규칙을 다시 조회해 SG·CIDR·포트·태그가 만든 값과 같은지 본다(조회 지연은 1·2·4초 뒤 다시 봄). 어긋나면 규칙을 지운다.
@@ -27,7 +30,7 @@ Slack 요청 하나로 요청자의 공인 IP에서 bastion SSH(tcp 22)를 정�
 ## 회수가 서로 기대지 않는 세 경로(결정 3 수정)
 
 1. AWS 1회 예약: 규칙마다 만료 시각에 그 규칙만 지운다(주 경로).
-2. bastion 1분 타이머: 태그와 규칙 내용만 보고 지운다. 열린 SSH 세션을 끊고 계정을 잠그는 것(만료일 1, `!!` 기본 계정도. 잠금이 실패해도 세션은 끊음)도 여기서 한다. 규칙을 지워도 추적 중인 연결은 시간 초과(기본 5일)까지 남기 때문이다. 조회·판정·설정 파일이 어떤 이유로든 실패하면 5분 안의 마지막 성공 조회로, 그보다 오래되면 모든 요청 계정을 잠근다. 설정 파일 `/etc/ops-access/config.json`: `{"region", "group_id", "core_sources": [고정 규칙이 출처로 참조할 수 있는 SG id]}`.
+2. bastion 1분 타이머: 태그와 규칙 내용만 보고 지운다. 살아 있는 규칙이 있는데 계정이 없는 요청은 키 기록(`/ops/access/key/<rid>`)의 요청 번호·만료가 규칙 태그와 같을 때만 계정을 만든다(6-2c, 아래). 열린 SSH 세션을 끊고 계정을 잠그는 것(만료일 1, `!!` 기본 계정도. 잠금이 실패해도 세션은 끊음)도 여기서 한다. 규칙을 지워도 추적 중인 연결은 시간 초과(기본 5일)까지 남기 때문이다. 조회·판정·설정 파일이 어떤 이유로든 실패하면 5분 안의 마지막 성공 조회로, 그보다 오래되면 모든 요청 계정을 잠근다. 설정 파일 `/etc/ops-access/config.json`: `{"region", "group_id", "core_sources": [고정 규칙이 출처로 참조할 수 있는 SG id]}`.
 3. ops-exec `ops-sweep`: 승인 기록과 대조한다(6-2c).
 
 IAM은 SG까지만 묶고 포트·CIDR은 묶지 못한다(EC2 서비스 권한 참조, 12-18 확인). 그래서 규칙 추가 권한은 부여 함수 역할에만 두고, 부여 함수를 거치지 않은 규칙은 타이머가 지운다.
@@ -38,21 +41,34 @@ IAM은 SG까지만 묶고 포트·CIDR은 묶지 못한다(EC2 서비스 권한 
 |---|---|
 | bastion SG | ingress 인자 없음(요청 규칙은 terraform이 건드리지 않음). 출구는 RDS SG 5432와 HTTPS 443뿐. RDS SG 쪽 입구는 핵심 root `rds.tf`의 고정 규칙. 교체할 때는 새 SG를 먼저 만든다(`create_before_destroy`) |
 | bastion(기본 꺼짐) | AL2023 arm64 `t4g.nano`, 공인 서브넷, IMDSv2·홉 1. 키 쌍이 없다. EC2 Instance Connect는 지우고, 남아 있으면 sshd를 막는다(옆문보다 SSH 없음). SSM 에이전트는 부팅 초기(`bootcmd`)에 막는다. cloud-init이 이 디렉터리의 `access_rules.py`·`bastion_timer.py`, 설정 파일, sshd 설정을 쓰고 마지막에 1분 타이머를 켠다. sshd는 `ops-access` 그룹만 받고, 셸·TTY 없이 RDS 주소의 5432로만 터널을 연다(`PermitOpen`). 타이머가 비정상으로 끝나면(잡지 못한 예외·50초 시간 제한·import 실패·계정 잠금 실패) 비상 유닛이 모든 요청 계정을 잠그고 세션을 끊는다. 조회·규칙 삭제 오류는 종료 코드 3이고 비상 유닛을 부르지 않는다 |
-| 부여 함수 | `grant.handler`, python3.13 arm64, 시간 제한 120초(함수의 남은 시간 하한 60·45초와 맞춤). 환경 변수 `ACCESS_SG_ID`·`ACCESS_SCHEDULE_GROUP`·`ACCESS_SCHEDULE_ROLE_ARN`·`ACCESS_SCHEDULE_DLQ_ARN` |
-| 부여 함수 역할 | IP 읽기(`/ops/access/ip/*`), 요청 번호 표지(`/ops/access/used/*`, `ssm:Overwrite=false`만), bastion SG에만 규칙 추가(새 규칙 자원은 `ops:managed=access`·태그 키 다섯 개 조건), 생성 때 태그만, 되돌리기 삭제, 그룹 안 예약 만들기(지우기 권한 없음), 예약 역할을 Scheduler에만 넘기기 |
+| 부여 함수 | `grant.handler`, python3.13 arm64, 시간 제한 120초(함수의 남은 시간 하한 60·45초와 맞춤). 환경 변수 `ACCESS_SG_ID`·`ACCESS_SCHEDULE_GROUP`·`ACCESS_SCHEDULE_ROLE_ARN`·`ACCESS_SCHEDULE_DLQ_ARN`. 로그는 상시 root(`terraform/github-oidc`)의 `/ops/access/grant`(90일)에 쓴다(`logging_config`, 6-2c 결정 A). 그 root를 먼저 apply해야 핵심 plan이 된다 |
+| 부여 함수 역할 | IP 읽기(`/ops/access/ip/*`), 요청 번호 표지(`/ops/access/used/*`)·요청 번호별 공개키(`/ops/access/key/*`) 쓰기(둘 다 `ssm:Overwrite=false`만), bastion SG에만 규칙 추가(새 규칙 자원은 `ops:managed=access`·태그 키 다섯 개 조건), 생성 때 태그만, 되돌리기 삭제, 그룹 안 예약 만들기(지우기 권한 없음), 예약 역할을 Scheduler에만 넘기기 |
 | 예약 역할 | 이 계정의 `ops-access` 그룹 예약만 맡음(`aws:SourceArn`·`aws:SourceAccount`). bastion SG 규칙 삭제, 실패 큐 보내기 |
-| bastion 역할 | 규칙 조회, bastion SG 규칙 삭제 |
+| bastion 역할 | 규칙 조회, bastion SG 규칙 삭제, 요청 번호별 공개키 읽기(`/ops/access/key/*`). IP 등록 값은 못 읽는다 |
 | access-apply 호출 역할 | main의 `access-apply.yml`이 `access-apply` 환경 승인 뒤에만 맡음. 부여 함수 호출 하나 |
+| ops-exec 역할 둘(6-2c) | 비공개 ops-exec main의 workflow 하나씩에만 묶는다(환경 없음). `access`(`ops-access.yml`): IP·공개키 등록(`/ops/access/ip/*` 쓰기), 규칙 조회. `sweep`(`ops-sweep.yml`): 규칙 조회, bastion SG 규칙 삭제(승인 기록 대조, fail-closed), 실패 큐 비우기, `/ops/access/used`·`/ops/access/key` 목록·삭제. 둘 다 규칙 추가·예약·등록 값 읽기 없음. 단 규칙 조회로 부여 규칙의 CIDR(요청자 IP)은 보이므로(자원 단위 권한 없음), ops-exec 코드는 규칙 id·태그만 쓰고 CIDR을 기록·출력하지 않는다. 두 workflow에는 `workflow_call`을 두지 않는다(다른 workflow가 같은 `job_workflow_ref`로 역할을 얻지 못하게) |
 | 실패 큐·알람 | 예약이 재시도까지 실패하면 SQS로 간다. 새 메시지가 들어올 때마다 CloudWatch 알람이 울린다(`NumberOfMessagesSent`, 1분 지표를 15분 창으로). 규칙이 이미 지워진 뒤의 예약(부여 되돌리기, 타이머가 먼저 지움)도 NotFound로 여기 오며 무해하다. 알림 대상은 비어 있고 6-2c ops-sweep이 큐를 비우며 가른다 |
 
 세 역할(부여 함수·예약·bastion)은 모두 `ec2:ModifySecurityGroupRules`·설명 바꾸기·태그 지우기와 생성 때 밖의 `ec2:CreateTags`를 거부한다. 계정 전체는 SCP가 없어 막지 못하므로, 다른 주체가 바꾼 규칙은 타이머·ops-sweep이 내용으로 걸러낸다.
 
 타이머는 계정 잠금·세션 끊기를 규칙 삭제보다 먼저 한다. aws 호출은 하나에 연결 5초·읽기 10초, 재시도 2회로 묶는다. 규칙 삭제는 시작부터 30초까지만 하고 남은 것은 다음 회차로 미룬다(`revoke_deferred`). 그래서 시간 제한에 걸려 비상 잠금이 살아 있는 승인 계정까지 잠그는 일을 피한다.
 
-## 6-2c에서 정할 것·할 것
+## 요청 계정 만들기(6-2c, 결정 A: 타이머가 SSM에서 끌어옴)
 
-- 요청 계정 `op-xxxxxxxx`와 그 공개키를 bastion에 넣는 경로를 정해야 한다. 지금 bastion에는 들어가는 길이 없다. 계정은 `ops-access` 그룹에 넣고, 키는 root 소유 `/etc/ssh/authorized_keys/<계정>`에 둔다. 계정은 타이머가 그 요청의 규칙을 볼 수 있게 된 뒤에 만든다(그 전에 만들면 타이머가 바로 잠근다).
-- `access-apply.yml`의 함수 호출은 `--cli-read-timeout 150`과 `AWS_MAX_ATTEMPTS=1`로 한다. CLI 기본 읽기 제한(60초)에 걸려 재시도하면, 두 번째 호출은 `refused`(요청 번호 사용됨)로 끝나지만 첫 호출은 `granted`일 수 있다.
+타이머는 잠금·규칙 삭제 뒤에, 살아 있는 규칙이 있는데 계정이 없는 요청 번호마다:
+1. `/ops/access/key/<rid>`를 읽어 요청 번호·만료(규칙 태그 `ops:expires`)·키 형식을 대조한다. 하나라도 다르면 만들지 않는다.
+2. 키 파일 `/etc/ssh/authorized_keys/<rid>`(root 0644, `restrict,port-forwarding,expiry-time="<규칙 만료>" ssh-ed25519 …`)를 먼저 쓰고, `useradd`(10초 제한, 그룹 `ops-access`, 셸 `/usr/sbin/nologin`, 홈 없음, 계정 만료일 = 규칙 만료 다음 날 UTC)를 한다. useradd가 실패하면 키 파일을 지운다. `expiry-time`은 시스템 시간대 기준이라 cloud-init이 bastion을 UTC로 둔다. 타이머가 멈춰도 sshd가 만료 뒤 키를 받지 않는다.
+3. 한 회차에 3개까지, 시작 뒤 20초 안에서만 새로 시작한다(계정 하나 최악 26초: 키 조회 연결 3초·읽기 5초 × 2회 + useradd 10초 → 50초 시간 제한 안). 만료까지 2분 미만이면 만들지 않는다. 이번 회차 조회가 실패했거나 계정 목록을 못 읽었으면 만들지 않는다.
+
+잠글 때는 키 파일부터 지운다. 잠긴 계정은 규칙이 다시 보여도 열지 않는다(다시 요청). 비상 유닛도 `op-*` 키 파일을 모두 지운다. 계정을 못 만들면 들어갈 수 없을 뿐이다(fail-closed, 종료 코드 3).
+
+## 승인 관문 `access-apply.yml`(6-2c)
+
+비공개 ops-exec가 ops-gate App으로 부른다. 입력은 요청 번호·확인 코드(run 이름)·별칭·시간·not_after·IP 버전뿐이다(IP 없음). 환경 `access-apply` 승인 뒤 호출 역할을 맡아 함수를 **한 번** 부른다(`AWS_MAX_ATTEMPTS=1`, `--cli-read-timeout 150`). CLI가 다시 부르면 두 번째 호출은 `refused`(요청 번호 사용됨)지만 첫 호출은 `granted`일 수 있기 때문이다. 다시 실행·정지 표시(`OPS_EXEC_STOP`≠0)·not_after 지남이면 호출 0회. 결과 줄에는 outcome·단계·만료·규칙 id·키 지문만 쓰고 IPv4 모양은 다시 가린다. `granted`가 아니면 job이 실패한다. 저장소 변수: `ACCESS_APPLY_ROLE_ARN`(핵심 root 출력), `ACCESS_GRANT_FUNCTION`(비우면 `urlshortener-access-grant`).
+
+## 6-2c에 남은 것(ops-exec·Hermes)
+
+- ops-exec `ops-access.yml`: 신원 대응표의 공개키와 Slack 원문의 IP로 등록 → 확인 코드 → 승인 카드 → `access-apply` 부르기·30분 뒤 취소 → 규칙 조회로 결과 확인 → Slack 결과물(접속 명령, IP·비밀번호 없음).
 - ops-sweep이 실패 큐를 비운다. `InvalidSecurityGroupRuleId.NotFound`는 무해로 보고, 그 밖의 실패는 Slack에 알린다.
 - 요청 번호 표지 `/ops/access/used/*`는 not_after(최대 60분)가 지나면 다시 쓸 일이 없다. ops-sweep이 이틀 지난 것을 지운다(Standard 파라미터 수 한도).
 - 밖에서 볼 수 있는 타이머 heartbeat(후보: `cloudwatch:namespace` 조건을 붙인 PutMetricData와, bastion이 켜져 있을 때만 있는 알람)
@@ -73,6 +89,9 @@ cd terraform/modules/access && terraform init -backend=false && terraform test
 실물에서 확인할 것(3.5 리허설):
 - EC2 범용 대상 1회 예약이 실제로 규칙을 지우는지(Input 키 대소문자 포함)
 - ingress 인자 없는 bastion SG에 규칙이 있어도 terraform plan 변경이 0인지
+- 타이머가 만든 계정(비밀번호 `!!`, 만료일 미래)으로 공개키 SSH 터널이 열리는지(UsePAM), 잠금 뒤 바로 끊기는지
+- ops-exec 역할의 SecureString 등록(AWS 관리 키 aws/ssm, kms 권한 없이), sweep 역할의 `GetParametersByPath`(경로 ARN)
+- 부여 함수가 상시 root의 로그 그룹에 쓰는지(`logging_config`, `/aws/lambda/…` 그룹은 생기지 않음)
 - `ssm:Overwrite=false` 조건으로 표지가 써지는지(조건이 안 맞으면 함수가 `claim`으로 거절하므로 열리지는 않음)
 - 태그 조건이 붙은 규칙 생성이 실제로 허용되는지
 - bastion cloud-init·sshd·타이머가 켜지는지, EC2 Instance Connect 제거·SSM 에이전트 막힘, 타이머를 일부러 실패시키면 비상 유닛이 도는지

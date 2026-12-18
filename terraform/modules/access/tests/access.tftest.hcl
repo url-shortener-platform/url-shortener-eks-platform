@@ -27,9 +27,9 @@ mock_provider "aws" {
       arn = "arn:aws:lambda:ap-northeast-2:123456789012:function:urlshortener-access-grant"
     }
   }
-  mock_resource "aws_cloudwatch_log_group" {
+  mock_data "aws_cloudwatch_log_group" {
     defaults = {
-      arn = "arn:aws:logs:ap-northeast-2:123456789012:log-group:/aws/lambda/urlshortener-access-grant"
+      arn = "arn:aws:logs:ap-northeast-2:123456789012:log-group:/ops/access/grant"
     }
   }
   mock_data "aws_ssm_parameter" {
@@ -60,6 +60,9 @@ variables {
   github_repository     = "example-org/example-repo"
   github_repo_path      = "example-org@111/example-repo@222"
   github_repo_id        = "222"
+  ops_exec_repository   = "example-org/example-exec"
+  ops_exec_repo_path    = "example-org@111/example-exec@333"
+  ops_exec_repo_id      = "333"
 }
 
 run "bastion_is_off_by_default_and_function_is_wired" {
@@ -74,6 +77,10 @@ run "bastion_is_off_by_default_and_function_is_wired" {
       aws_lambda_function.grant.runtime == "python3.13"
     )
     error_message = "부여 함수는 grant.handler, python3.13, 시간 제한 120초여야 합니다(grant.py 남은 시간 하한과 맞춤)."
+  }
+  assert {
+    condition     = aws_lambda_function.grant.logging_config[0].log_group == "/ops/access/grant"
+    error_message = "부여 함수 로그는 상시 root의 /ops/access/grant에 남겨야 합니다(핵심 인프라를 꺼도 감사 기록 유지)."
   }
   assert {
     condition = aws_lambda_function.grant.environment[0].variables == tomap({
@@ -167,7 +174,7 @@ run "role_policies_match_exactly" {
         Sid      = "WriteOwnLogs"
         Effect   = "Allow"
         Action   = ["logs:CreateLogStream", "logs:PutLogEvents"]
-        Resource = "arn:aws:logs:ap-northeast-2:123456789012:log-group:/aws/lambda/urlshortener-access-grant:*"
+        Resource = "arn:aws:logs:ap-northeast-2:123456789012:log-group:/ops/access/grant:*"
       },
       {
         Sid      = "ReadRegisteredIp"
@@ -180,6 +187,13 @@ run "role_policies_match_exactly" {
         Effect    = "Allow"
         Action    = "ssm:PutParameter"
         Resource  = "arn:aws:ssm:ap-northeast-2:123456789012:parameter/ops/access/used/*"
+        Condition = { StringEquals = { "ssm:Overwrite" = "false" } }
+      },
+      {
+        Sid       = "HandOverKeyOnce"
+        Effect    = "Allow"
+        Action    = "ssm:PutParameter"
+        Resource  = "arn:aws:ssm:ap-northeast-2:123456789012:parameter/ops/access/key/*"
         Condition = { StringEquals = { "ssm:Overwrite" = "false" } }
       },
       {
@@ -254,7 +268,7 @@ run "role_policies_match_exactly" {
         Action   = "sqs:SendMessage"
         Resource = "arn:aws:sqs:ap-northeast-2:123456789012:urlshortener-access-revoke-dlq"
       },
-    ], slice(jsondecode(aws_iam_role_policy.grant.policy).Statement, 9, 11))
+    ], slice(jsondecode(aws_iam_role_policy.grant.policy).Statement, 10, 12))
     error_message = "예약 역할 정책은 bastion SG 규칙 삭제, 실패 큐 보내기, 공통 거부뿐이어야 합니다."
   }
   assert {
@@ -271,15 +285,22 @@ run "role_policies_match_exactly" {
         Action   = "ec2:RevokeSecurityGroupIngress"
         Resource = "arn:aws:ec2:ap-northeast-2:123456789012:security-group/sg-0bastion0000000000"
       },
-    ], slice(jsondecode(aws_iam_role_policy.grant.policy).Statement, 9, 11))
-    error_message = "bastion 역할 정책은 규칙 조회, 자기 SG 규칙 삭제, 공통 거부뿐이어야 합니다."
+      {
+        Sid      = "ReadRequestKeys"
+        Effect   = "Allow"
+        Action   = "ssm:GetParameter"
+        Resource = "arn:aws:ssm:ap-northeast-2:123456789012:parameter/ops/access/key/*"
+      },
+    ], slice(jsondecode(aws_iam_role_policy.grant.policy).Statement, 10, 12))
+    error_message = "bastion 역할 정책은 규칙 조회, 자기 SG 규칙 삭제, 요청 번호별 공개키 읽기, 공통 거부뿐이어야 합니다(IP 등록 값 읽기 없음)."
   }
 }
 
 run "every_role_denies_rule_edits" {
   assert {
     condition = alltrue([
-      for p in [aws_iam_role_policy.grant.policy, aws_iam_role_policy.schedule.policy, aws_iam_role_policy.bastion.policy] :
+      for p in [aws_iam_role_policy.grant.policy, aws_iam_role_policy.schedule.policy, aws_iam_role_policy.bastion.policy,
+      aws_iam_role_policy.ops_exec_access.policy, aws_iam_role_policy.ops_exec_sweep.policy] :
       anytrue([
         for s in jsondecode(p).Statement :
         s.Effect == "Deny" && contains(flatten([s.Action]), "ec2:ModifySecurityGroupRules") && s.Resource == "*"
@@ -289,7 +310,7 @@ run "every_role_denies_rule_edits" {
         s.Effect == "Deny" && s.Action == "ec2:CreateTags" && s.Condition.StringNotEquals["ec2:CreateAction"] == "AuthorizeSecurityGroupIngress"
       ])
     ])
-    error_message = "세 역할 모두 규칙 수정과 생성 때 밖의 태그 붙이기를 거부해야 합니다."
+    error_message = "규칙을 다루는 다섯 역할 모두 규칙 수정과 생성 때 밖의 태그 붙이기를 거부해야 합니다."
   }
 }
 
@@ -299,11 +320,11 @@ run "schedule_and_bastion_roles_only_revoke_own_sg" {
       for p in [aws_iam_role_policy.schedule.policy, aws_iam_role_policy.bastion.policy] :
       alltrue([
         for s in jsondecode(p).Statement :
-        contains(["ec2:RevokeSecurityGroupIngress", "ec2:DescribeSecurityGroupRules", "sqs:SendMessage"], s.Action)
+        contains(["ec2:RevokeSecurityGroupIngress", "ec2:DescribeSecurityGroupRules", "sqs:SendMessage", "ssm:GetParameter"], s.Action)
         if s.Effect == "Allow"
       ])
     ])
-    error_message = "예약·bastion 역할의 허용은 규칙 조회·삭제(와 예약의 실패 큐 보내기)뿐이어야 합니다."
+    error_message = "예약·bastion 역할의 허용은 규칙 조회·삭제(와 예약의 실패 큐 보내기, bastion의 키 읽기)뿐이어야 합니다."
   }
   assert {
     condition = alltrue([
@@ -394,6 +415,8 @@ run "bastion_on_is_locked_down" {
       strcontains(output.bastion_user_data, "OnFailure=ops-access-failsafe.service") &&
       strcontains(output.bastion_user_data, "SuccessExitStatus=3") &&
       strcontains(output.bastion_user_data, "usermod --lock --expiredate 1 \"$u\"") &&
+      strcontains(output.bastion_user_data, "rm -f /etc/ssh/authorized_keys/op-*") &&
+      strcontains(output.bastion_user_data, "\ntimezone: Etc/UTC\n") &&
       strcontains(output.bastion_user_data, "rpm -e ec2-instance-connect") &&
       strcontains(output.bastion_user_data, "bootcmd:\n  - [systemctl, mask, --now, amazon-ssm-agent]") &&
       strcontains(output.bastion_user_data, "then systemctl mask --now sshd; fi")
@@ -409,6 +432,81 @@ run "bastion_on_is_locked_down" {
     # 인스턴스에는 원문을 gzip해 넣는다. EC2 한도는 base64 전 16KB(base64로 약 21.8KB).
     condition     = aws_instance.bastion[0].user_data_base64 == base64gzip(output.bastion_user_data) && length(aws_instance.bastion[0].user_data_base64) < 21800
     error_message = "bastion user_data는 cloud-init 원문의 gzip이어야 하고 16KB 아래여야 합니다(EC2 한도)."
+  }
+}
+
+run "ops_exec_roles_are_pinned_to_one_workflow_each" {
+  assert {
+    condition = alltrue([
+      for k, wf in { access = "ops-access.yml", sweep = "ops-sweep.yml" } :
+      jsondecode(aws_iam_role.ops_exec[k].assume_role_policy).Statement[0].Condition.StringEquals == {
+        "token.actions.githubusercontent.com:sub"              = "repo:example-org@111/example-exec@333:ref:refs/heads/main"
+        "token.actions.githubusercontent.com:aud"              = "sts.amazonaws.com"
+        "token.actions.githubusercontent.com:repository_id"    = "333"
+        "token.actions.githubusercontent.com:ref"              = "refs/heads/main"
+        "token.actions.githubusercontent.com:job_workflow_ref" = "example-org/example-exec/.github/workflows/${wf}@refs/heads/main"
+      }
+    ])
+    error_message = "ops-exec 역할은 각각 main의 workflow 파일 하나에만 묶여야 합니다."
+  }
+  assert {
+    condition = jsondecode(aws_iam_role_policy.ops_exec_access.policy).Statement == concat([
+      {
+        Sid      = "RegisterIpAndKey"
+        Effect   = "Allow"
+        Action   = "ssm:PutParameter"
+        Resource = "arn:aws:ssm:ap-northeast-2:123456789012:parameter/ops/access/ip/*"
+      },
+      {
+        Sid      = "DescribeRules"
+        Effect   = "Allow"
+        Action   = "ec2:DescribeSecurityGroupRules"
+        Resource = "*"
+      },
+    ], slice(jsondecode(aws_iam_role_policy.grant.policy).Statement, 10, 12))
+    error_message = "ops-exec access 역할은 IP·공개키 등록과 규칙 조회뿐이어야 합니다(규칙 추가·IP 읽기 없음)."
+  }
+  assert {
+    condition = jsondecode(aws_iam_role_policy.ops_exec_sweep.policy).Statement == concat([
+      {
+        Sid      = "DescribeRules"
+        Effect   = "Allow"
+        Action   = "ec2:DescribeSecurityGroupRules"
+        Resource = "*"
+      },
+      {
+        Sid      = "RevokeRuleInBastionSg"
+        Effect   = "Allow"
+        Action   = "ec2:RevokeSecurityGroupIngress"
+        Resource = "arn:aws:ec2:ap-northeast-2:123456789012:security-group/sg-0bastion0000000000"
+      },
+      {
+        Sid      = "DrainRevokeDlq"
+        Effect   = "Allow"
+        Action   = ["sqs:GetQueueUrl", "sqs:ReceiveMessage", "sqs:DeleteMessage"]
+        Resource = "arn:aws:sqs:ap-northeast-2:123456789012:urlshortener-access-revoke-dlq"
+      },
+      {
+        Sid    = "ListMarkersAndKeys"
+        Effect = "Allow"
+        Action = "ssm:GetParametersByPath"
+        Resource = [
+          "arn:aws:ssm:ap-northeast-2:123456789012:parameter/ops/access/used",
+          "arn:aws:ssm:ap-northeast-2:123456789012:parameter/ops/access/key",
+        ]
+        Condition = { StringEquals = { "ssm:Recursive" = "false" } }
+      },
+      {
+        Sid    = "DeleteOldMarkersAndKeys"
+        Effect = "Allow"
+        Action = "ssm:DeleteParameter"
+        Resource = [
+          "arn:aws:ssm:ap-northeast-2:123456789012:parameter/ops/access/used/*",
+          "arn:aws:ssm:ap-northeast-2:123456789012:parameter/ops/access/key/*",
+        ]
+      },
+    ], slice(jsondecode(aws_iam_role_policy.grant.policy).Statement, 10, 12))
+    error_message = "ops-exec sweep 역할은 규칙 조회·bastion SG 규칙 삭제·실패 큐 비우기·표지와 키 정리뿐이어야 합니다."
   }
 }
 

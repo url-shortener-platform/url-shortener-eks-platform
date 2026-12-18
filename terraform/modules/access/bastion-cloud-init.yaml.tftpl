@@ -1,6 +1,8 @@
 #cloud-config
 # ops access bastion (ops-agent stage 6-2b). Files first, timer last. The whole document is gzipped (EC2 16KB limit).
 # bootcmd runs early on every boot: no SSM agent window, even if Default Host Management is on in the account.
+# UTC: the timer writes key expiry-time in system local time (OpenSSH 8.7 on AL2023).
+timezone: Etc/UTC
 bootcmd:
   - [systemctl, mask, --now, amazon-ssm-agent]
 write_files:
@@ -68,6 +70,7 @@ write_files:
     permissions: "0755"
     content: |
       #!/bin/sh
+      rm -f /etc/ssh/authorized_keys/op-*
       getent passwd | cut -d: -f1 | grep -E '^op-[0-9a-f]{8}$' | while read -r u; do
         usermod --lock --expiredate 1 "$u"
         pkill -KILL -u "$u"

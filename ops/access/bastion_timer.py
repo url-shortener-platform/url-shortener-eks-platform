@@ -7,9 +7,12 @@ bastion에서 root로 1분마다 돈다(systemd timer, 6-2b). 하는 일:
    규칙을 지워도 열린 SSH 연결은 시간 초과(기본 5일)까지 남기 때문이다(연결 추적 문서, 12-18 확인).
 3. AWS 조회·판정이 어떤 이유로든 실패하면(설정 파일 오류 포함) 마지막 성공 조회(STALE_AFTER 안)의 만료로 계정을 판정하고,
    그보다 오래됐거나 없으면 모든 요청 계정을 잠근다.
+4. 살아 있는 규칙이 있는데 계정이 없는 요청 번호는 부여 함수가 쓴 /ops/access/key/<rid>를 읽어 계정을 만든다(6-2c, 결정 A).
+   키 기록의 요청 번호·만료가 규칙 태그와 같을 때만 만든다. 이번 회차 조회가 실패했으면 만들지 않는다.
+   잠긴 계정은 다시 열지 않는다(다시 요청). 계정은 ops-access 그룹·셸 없음이고, 키 줄은 restrict,port-forwarding이다.
 핵심 인프라 고정 규칙(ops:managed=core)은 설정 파일 core_sources의 SG를 출처로 참조할 때만 남긴다(기본 없음).
 규칙 회수의 주 경로는 부여 때 만든 AWS 1회 예약이다. 이 타이머와 ops-exec ops-sweep은 서로 기대지 않는 다른 경로다.
-bastion 역할은 자기 SG 규칙의 조회·삭제만 갖는다. 출력(journald)에 IP를 넣지 않는다. Python 3.9 호환, 표준 라이브러리만.
+bastion 역할은 자기 SG 규칙의 조회·삭제와 요청 번호별 공개키 읽기만 갖는다. 출력(journald)에 IP를 넣지 않는다. Python 3.9 호환, 표준 라이브러리만.
 """
 import argparse
 import datetime as dt
@@ -26,11 +29,17 @@ import access_rules as ar  # noqa: E402
 STALE_AFTER = dt.timedelta(minutes=5)
 HANDLED_ERRORS = 3
 REVOKE_BUDGET = 30.0  # 초. systemd TimeoutStartSec=50 안에서 조회(최악 약 31초)와 겹쳐도 끝나게
+MAX_CREATES = 3  # 한 회차에 만드는 계정 수. 나머지는 다음 회차
+# 계정 하나 만드는 최악 비용: 키 조회(연결 3초·읽기 5초 × 2회 = 16초) + useradd(timeout 10초) = 26초.
+# 시작 뒤 20초가 지났으면 새로 만들지 않는다(20 + 26 = 46 < TimeoutStartSec 50). 넘으면 비상 유닛이 살아 있는 계정까지 잠근다.
+CREATE_START_LIMIT = 20.0
+MIN_LEFT_TO_CREATE = dt.timedelta(minutes=2)  # 만료가 이보다 가까우면 만들지 않는다(만든 직후 잠김)
+KEYS_DIR = "/etc/ssh/authorized_keys"
 
 
 def run_once(aws: Any, local: Any, group_id: str, now: dt.datetime, state_path: str,
              core_sources: Sequence[str] = (), clock: Callable[[], float] = time.monotonic,
-             revoke_budget: float = REVOKE_BUDGET) -> Dict[str, Any]:
+             revoke_budget: float = REVOKE_BUDGET, create_limit: float = CREATE_START_LIMIT) -> Dict[str, Any]:
     """조회·판정 → 계정 잠금·세션 끊기 → 규칙 삭제 순서. 잠금을 먼저 해서, 규칙 삭제가 느려 시간 제한(systemd)에
     걸려도 만료 계정의 세션은 이미 끊겨 있게 한다(규칙 삭제는 1회 예약·ops-sweep도 한다).
     규칙 삭제는 시작부터 revoke_budget초까지만 하고 남은 것은 다음 회차로 미룬다(시간 제한으로 실패해 비상 잠금이
@@ -52,11 +61,12 @@ def run_once(aws: Any, local: Any, group_id: str, now: dt.datetime, state_path: 
     else:
         _store_live(state_path, now, live)
         report["live"] = sorted(live)
+    accounts_ok = True
     try:
         accounts = local.list_accounts()
     except Exception as e:  # noqa: BLE001
         report["lock_errors"].append({"account": "*", "error": _err(e)})
-        accounts = []
+        accounts, accounts_ok = [], False
     for name in ar.accounts_to_lock(accounts, live, now):
         try:
             if local.lock(name):
@@ -72,7 +82,44 @@ def run_once(aws: Any, local: Any, group_id: str, now: dt.datetime, state_path: 
             report["revoked"].append({"rule_id": rule_id, "reasons": reasons})
         except Exception as e:  # noqa: BLE001
             report["revoke_errors"].append({"rule_id": rule_id, "reasons": reasons, "error": _err(e)})
+    if "lookup_error" not in report and accounts_ok:
+        _create_accounts(aws, local, live, set(accounts), report, lambda: clock() - started > create_limit, now)
     return report
+
+
+def key_problem(body: Any, rid: str, expires: str) -> Optional[str]:
+    """부여 함수가 쓴 키 기록이 이 요청 번호·규칙 만료와 맞는지. 맞으면 None."""
+    try:
+        rec = json.loads(body)
+    except (TypeError, ValueError):
+        return "키 기록이 JSON이 아님"
+    if not isinstance(rec, dict) or rec.get("rid") != rid:
+        return "키 기록의 요청 번호가 다름"
+    if rec.get("expires") != expires:
+        return "키 기록의 만료가 규칙 태그와 다름"
+    if ar.ssh_key(rec.get("key")) != rec.get("key"):
+        return "키 기록의 공개키 형식이 아님"
+    return None
+
+
+def _create_accounts(aws: Any, local: Any, live: Dict[str, str], existing: Any, report: Dict[str, Any],
+                     over_budget: Callable[[], bool], now: dt.datetime) -> None:
+    report["created"], report["create_errors"] = [], []
+    todo = [rid for rid in sorted(live) if rid not in existing
+            and (ar.parse_utc(live[rid]) or now) - now >= MIN_LEFT_TO_CREATE]
+    for n, rid in enumerate(todo):
+        if n >= MAX_CREATES or over_budget():
+            report["create_deferred"] = todo[n:]
+            break
+        try:
+            body = aws.get_key(rid)
+            problem = key_problem(body, rid, live[rid])
+            if problem:
+                raise ValueError(problem)
+            local.create(rid, json.loads(body)["key"], live[rid])
+            report["created"].append(rid)
+        except Exception as e:  # noqa: BLE001 - 못 만들면 들어갈 수 없을 뿐이다(fail-closed)
+            report["create_errors"].append({"account": rid, "error": _err(e)})
 
 
 def _err(e: BaseException) -> str:
@@ -116,9 +163,9 @@ class AwsCli:
     def __init__(self, region: str, run: Runner = _run):
         self.region, self.run = region, run
 
-    def _call(self, args: List[str]) -> str:
-        # 호출 하나의 시간을 묶는다(연결 5초·읽기 10초, 재시도 횟수는 systemd 유닛의 AWS_MAX_ATTEMPTS=2).
-        p = self.run(["aws", "--no-cli-pager", "--cli-connect-timeout", "5", "--cli-read-timeout", "10",
+    def _call(self, args: List[str], connect: int = 5, read: int = 10) -> str:
+        # 호출 하나의 시간을 묶는다(기본 연결 5초·읽기 10초, 재시도 횟수는 systemd 유닛의 AWS_MAX_ATTEMPTS=2).
+        p = self.run(["aws", "--no-cli-pager", "--cli-connect-timeout", str(connect), "--cli-read-timeout", str(read),
                       "--region", self.region, "--output", "json"] + args)
         if p.returncode != 0:
             raise RuntimeError(f"aws {' '.join(args[:2])} 실패({p.returncode}): {ar.mask_ips(p.stderr.strip())[:200]}")
@@ -131,6 +178,15 @@ class AwsCli:
             raise RuntimeError("규칙 목록 형식이 아님")
         return [r for r in rules if isinstance(r, dict) and r.get("GroupId") == group_id]
 
+    def get_key(self, rid: str) -> str:
+        if not ar.RID_RE.match(rid):
+            raise ValueError("요청 번호 형식이 아님")
+        out = json.loads(self._call(["ssm", "get-parameter", "--name", ar.KEY_PARAM_PREFIX + rid], connect=3, read=5))
+        value = (out.get("Parameter") or {}).get("Value")
+        if not isinstance(value, str):
+            raise RuntimeError("키 기록 형식이 아님")
+        return value
+
     def revoke(self, group_id: str, rule_id: str) -> None:
         try:
             self._call(["ec2", "revoke-security-group-ingress", "--group-id", group_id, "--security-group-rule-ids", rule_id])
@@ -140,10 +196,34 @@ class AwsCli:
 
 
 class LocalAccounts:
-    """요청 번호 이름 계정을 찾고 잠근 뒤(만료일 1) 그 계정의 프로세스를 끊는다(root). 이미 잠겼으면 잠금은 건너뛴다."""
+    """요청 번호 이름 계정을 만들고(키 파일 → useradd), 잠근다(키 파일 삭제 → 만료일 1 → 프로세스 끊기, root)."""
 
-    def __init__(self, run: Runner = _run, passwd: str = "/etc/passwd", shadow: str = "/etc/shadow"):
-        self.run, self.passwd, self.shadow = run, passwd, shadow
+    def __init__(self, run: Runner = _run, passwd: str = "/etc/passwd", shadow: str = "/etc/shadow", keys_dir: str = KEYS_DIR):
+        self.run, self.passwd, self.shadow, self.keys_dir = run, passwd, shadow, keys_dir
+
+    def create(self, name: str, key: str, expires: str) -> None:
+        """키 파일(root 소유 0644)을 먼저 쓰고 계정을 만든다. useradd가 실패하면 키 파일을 지운다.
+        계정 만료일은 규칙 만료 다음 날(UTC)이다: 타이머가 멈췄을 때의 마지막 뒷받침이고, 실제 잠금은 타이머가 만료 1분 안에 한다."""
+        exp = ar.parse_utc(expires)
+        if not ar.RID_RE.match(name) or ar.ssh_key(key) != key or exp is None:
+            raise ValueError("계정 이름·공개키·만료 형식이 아님")
+        path = os.path.join(self.keys_dir, name)
+        tmp = path + ".tmp"
+        # expiry-time: sshd가 이 시각 뒤에는 키를 받지 않는다(타이머가 멈췄을 때의 뒷받침). 시스템 시간대 기준이라
+        # cloud-init이 bastion 시간대를 UTC로 둔다(OpenSSH 8.7, Z 접미사는 쓰지 않음).
+        with open(tmp, "w", encoding="ascii") as f:
+            f.write(f'restrict,port-forwarding,expiry-time="{exp.strftime("%Y%m%d%H%M%S")}" {key}\n')
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+        day = (exp + dt.timedelta(days=1)).date().isoformat()
+        p = self.run(["timeout", "10", "useradd", "--no-create-home", "--no-user-group", "--gid", ar.ACCOUNT_GROUP, "--shell", "/usr/sbin/nologin",
+                      "--expiredate", day, "--comment", "ops access", name])
+        if p.returncode != 0:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            raise RuntimeError(f"useradd 실패({p.returncode}): {p.stderr.strip()[:200]}")
 
     def list_accounts(self) -> List[str]:
         with open(self.passwd, encoding="utf-8") as f:
@@ -167,6 +247,13 @@ class LocalAccounts:
         if not ar.RID_RE.match(name):
             raise ValueError("요청 번호 이름 계정이 아님")
         changed, errors = False, []
+        try:
+            os.remove(os.path.join(self.keys_dir, name))
+            changed = True
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            errors.append(f"키 파일 삭제 실패: {type(e).__name__}")
         try:
             locked = self._fully_locked(name)
         except (OSError, ValueError):
@@ -230,7 +317,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:  # pragma: no cover - bas
     # 잡지 못한 예외(1)·시간 제한·import 실패도 실패로 끝나 비상 잠금이 돈다.
     if report["lock_errors"]:
         return 1
-    return HANDLED_ERRORS if report.get("lookup_error") or report["revoke_errors"] else 0
+    return HANDLED_ERRORS if report.get("lookup_error") or report["revoke_errors"] or report.get("create_errors") else 0
 
 
 if __name__ == "__main__":  # pragma: no cover

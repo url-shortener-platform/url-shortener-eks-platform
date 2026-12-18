@@ -7,6 +7,10 @@ locals {
   github_repo      = "url-shortener-eks-platform"
   github_repo_id   = "1478972208"
   github_repo_path = "${local.github_owner}@364376356/${local.github_repo}@${local.github_repo_id}"
+
+  # 비공개 ops-exec(6-2c). 저장소 sub 형식은 고정 형식(owner@id/repo@id)이다(GET .../actions/oidc/customization/sub, 12-18 확인).
+  ops_exec_repo_id   = "1482064642"
+  ops_exec_repo_path = "${local.github_owner}@364376356/ops-exec@${local.ops_exec_repo_id}"
 }
 
 module "access" {
@@ -25,4 +29,9 @@ module "access" {
   github_repository = "${local.github_owner}/${local.github_repo}"
   github_repo_path  = local.github_repo_path
   github_repo_id    = local.github_repo_id
+
+  # 로그 그룹(/ops/access/grant)은 terraform/github-oidc가 만든다. 그 root를 먼저 apply해야 이 plan이 된다.
+  ops_exec_repository = "${local.github_owner}/ops-exec"
+  ops_exec_repo_path  = local.ops_exec_repo_path
+  ops_exec_repo_id    = local.ops_exec_repo_id
 }
