@@ -67,8 +67,8 @@ variables {
 
 run "bastion_is_off_by_default_and_function_is_wired" {
   assert {
-    condition     = length(aws_instance.bastion) == 0 && output.bastion_public_ip == null
-    error_message = "bastion은 기본 꺼짐이어야 합니다."
+    condition     = length(aws_instance.bastion) == 0 && output.bastion_public_ip == null && length(aws_ssm_parameter.endpoint) == 0 && output.endpoint_parameter_name == null
+    error_message = "bastion은 기본 꺼짐이어야 하고, 꺼져 있으면 접속 정보 파라미터도 없어야 합니다(낡은 주소를 남기지 않음)."
   }
   assert {
     condition = (
@@ -374,6 +374,23 @@ run "bastion_on_is_locked_down" {
     bastion_enabled = true
   }
   assert {
+    # 접속 정보(6-2c-3): bastion 공개 DNS 이름과 PermitOpen과 같은 RDS 주소. 비밀이 아니므로 String
+    condition = (
+      length(aws_ssm_parameter.endpoint) == 1 &&
+      aws_ssm_parameter.endpoint[0].name == "/ops/access/endpoint" &&
+      aws_ssm_parameter.endpoint[0].type == "String" &&
+      jsondecode(aws_ssm_parameter.endpoint[0].value) == {
+        bastion = aws_instance.bastion[0].public_dns
+        db = {
+          primary = "primary.test.ap-northeast-2.rds.amazonaws.com"
+          replica = "replica.test.ap-northeast-2.rds.amazonaws.com"
+        }
+      } &&
+      output.endpoint_parameter_name == "/ops/access/endpoint"
+    )
+    error_message = "bastion을 켜면 접속 정보 파라미터(bastion 공개 DNS 이름·PermitOpen과 같은 DB 주소)가 있어야 합니다."
+  }
+  assert {
     condition = (
       length(aws_instance.bastion) == 1 &&
       aws_instance.bastion[0].metadata_options[0].http_tokens == "required" &&
@@ -463,8 +480,14 @@ run "ops_exec_roles_are_pinned_to_one_workflow_each" {
         Action   = "ec2:DescribeSecurityGroupRules"
         Resource = "*"
       },
+      {
+        Sid      = "ReadEndpoint"
+        Effect   = "Allow"
+        Action   = "ssm:GetParameter"
+        Resource = "arn:aws:ssm:ap-northeast-2:123456789012:parameter/ops/access/endpoint"
+      },
     ], slice(jsondecode(aws_iam_role_policy.grant.policy).Statement, 10, 12))
-    error_message = "ops-exec access 역할은 IP·공개키 등록과 규칙 조회뿐이어야 합니다(규칙 추가·IP 읽기 없음)."
+    error_message = "ops-exec access 역할은 IP·공개키 등록, 규칙 조회, 접속 정보 읽기뿐이어야 합니다(규칙 추가·IP 읽기 없음)."
   }
   assert {
     condition = jsondecode(aws_iam_role_policy.ops_exec_sweep.policy).Statement == concat([

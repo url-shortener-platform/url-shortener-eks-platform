@@ -34,7 +34,7 @@ variable "rds_security_group_id" {
 }
 
 variable "rds_hosts" {
-  description = "요청자 터널이 열 수 있는 RDS 주소(sshd PermitOpen). 이 주소의 5432 말고는 열 수 없다"
+  description = "요청자 터널이 열 수 있는 RDS 주소(sshd PermitOpen). 이 주소의 5432 말고는 열 수 없다. 순서는 [기본, 읽기 복제본](접속 정보 endpoint.tf가 이 순서로 이름 붙임)"
   type        = list(string)
 
   validation {

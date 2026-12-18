@@ -1,7 +1,7 @@
 # ---------- ops-exec 역할 두 개(ops-agent 6단계-2c) ----------
 # ops-exec는 비공개 Free 저장소라 환경 승인이 없다. 그래서 승인 없이 해도 되는 일만 준다.
 # - access(ops-access.yml): IP·공개키 등록(승인 전 자동, 확인 코드에 버전·해시·지문이 들어가 승인 뒤 바뀌면 부여 거절),
-#   부여 결과 확인(규칙 조회).
+#   부여 결과 확인(규칙 조회), 접속 정보 읽기(endpoint.tf, 비밀 아님, 6-2c-3: 등록 전 bastion 켜짐 확인·접속 안내).
 # - sweep(ops-sweep.yml): 승인 기록 대조로 근거 없는 규칙 회수(fail-closed), 회수 실패 큐 비우기, 오래된 표지·키 정리.
 # 둘 다 규칙 추가·예약 만들기·등록 값(SSM) 읽기는 못 한다. 단, 규칙 조회(DescribeSecurityGroupRules, 자원 단위 권한 없음)로
 # 부여 규칙의 CIDR(요청자 IP)은 보인다. 그래서 ops-exec 코드는 규칙 id·태그만 쓰고 CIDR을 기록·출력하지 않는다.
@@ -56,6 +56,14 @@ resource "aws_iam_role_policy" "ops_exec_access" {
         Effect   = "Allow"
         Action   = "ec2:DescribeSecurityGroupRules"
         Resource = "*"
+      },
+      {
+        # 등록 전에 bastion이 켜져 있는지 보고(없으면 거절), 부여 확인 때 bastion 이름·DB 주소를 결과 표지에 싣는다(6-2c-3).
+        # 이 파라미터 하나만(IP 등록 값은 못 읽음).
+        Sid      = "ReadEndpoint"
+        Effect   = "Allow"
+        Action   = "ssm:GetParameter"
+        Resource = "${local.param_arn}${local.endpoint_param_name}"
       },
     ], local.guard_statements)
   })
