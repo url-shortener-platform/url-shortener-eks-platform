@@ -1,0 +1,75 @@
+#cloud-config
+# ops access bastion (ops-agent stage 6-2b). Files first, timer last.
+write_files:
+  - path: /opt/ops-access/access_rules.py
+    owner: root:root
+    permissions: "0644"
+    encoding: gz+b64
+    content: ${rules_gz}
+  - path: /opt/ops-access/bastion_timer.py
+    owner: root:root
+    permissions: "0644"
+    encoding: gz+b64
+    content: ${timer_gz}
+  - path: /etc/ops-access/config.json
+    owner: root:root
+    permissions: "0644"
+    content: '${timer_config}'
+  # Loaded before 50-redhat.conf, so these values win (sshd keeps the first value).
+  # Only the ops-access group may log in. No shell, no TTY, local forwarding to RDS 5432 only.
+  - path: /etc/ssh/sshd_config.d/10-ops-access.conf
+    owner: root:root
+    permissions: "0600"
+    content: |
+      PermitRootLogin no
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      AuthorizedKeysFile /etc/ssh/authorized_keys/%u
+      AllowGroups ops-access
+      PermitTTY no
+      ForceCommand /usr/sbin/nologin
+      AllowTcpForwarding local
+      PermitOpen ${permit_open}
+      AllowStreamLocalForwarding no
+      AllowAgentForwarding no
+      X11Forwarding no
+      PermitTunnel no
+      GatewayPorts no
+      ClientAliveInterval 30
+      ClientAliveCountMax 4
+  - path: /etc/systemd/system/ops-access-timer.service
+    owner: root:root
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=ops access: remove unapproved bastion SG rules, lock expired request accounts
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/bin/python3 -I /opt/ops-access/bastion_timer.py --config /etc/ops-access/config.json --state /var/lib/ops-access/state.json
+      StateDirectory=ops-access
+      TimeoutStartSec=50
+      NoNewPrivileges=yes
+      PrivateTmp=yes
+  - path: /etc/systemd/system/ops-access-timer.timer
+    owner: root:root
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=ops access bastion timer, every minute
+
+      [Timer]
+      OnBootSec=30s
+      OnUnitActiveSec=60s
+      AccuracySec=5s
+
+      [Install]
+      WantedBy=timers.target
+runcmd:
+  - [groupadd, --system, --force, ops-access]
+  - [install, -d, -o, root, -g, root, -m, "0755", /etc/ssh/authorized_keys]
+  - [sh, -c, "sshd -t && systemctl restart sshd"]
+  - [systemctl, daemon-reload]
+  - [systemctl, enable, --now, ops-access-timer.timer]

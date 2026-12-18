@@ -30,7 +30,22 @@ Slack 요청 하나로 요청자의 공인 IP에서 bastion SSH(tcp 22)를 정�
 2. bastion 1분 타이머: 태그와 규칙 내용만 보고 지운다. 열린 SSH 세션을 끊고 계정을 잠그는 것(만료일 1, `!!` 기본 계정도. 잠금이 실패해도 세션은 끊음)도 여기서 한다. 규칙을 지워도 추적 중인 연결은 시간 초과(기본 5일)까지 남기 때문이다. 조회·판정·설정 파일이 어떤 이유로든 실패하면 5분 안의 마지막 성공 조회로, 그보다 오래되면 모든 요청 계정을 잠근다. 설정 파일 `/etc/ops-access/config.json`: `{"region", "group_id", "core_sources": [고정 규칙이 출처로 참조할 수 있는 SG id]}`.
 3. ops-exec `ops-sweep`: 승인 기록과 대조한다(6-2c).
 
-IAM은 SG까지만 묶고 포트·CIDR은 묶지 못한다(EC2 서비스 권한 참조, 12-18 확인). 그래서 규칙 추가 권한은 부여 함수 역할에만 두고, 부여 함수를 거치지 않은 규칙은 타이머가 지운다. 6-2b에서 더할 것: 규칙 내용·태그를 나중에 바꾸는 `ec2:ModifySecurityGroupRules`와 생성 때 밖의 `ec2:CreateTags`를 거부(태그는 `ec2:CreateAction=AuthorizeSecurityGroupIngress`일 때만), 회수 예약의 실패 큐(SQS)와 알람, 함수 시간 제한 120초(함수는 남은 시간이 60초 미만이면 요청 번호를 쓰기 전에, 45초 미만이면 규칙을 만들기 전에 거절한다), bastion 설정 파일을 타이머보다 먼저 배치(bastion SG에 핵심 인프라 고정 규칙이 있으면 출처 SG를 `core_sources`에 넣는다. 빠지면 타이머가 1분 안에 지운다).
+IAM은 SG까지만 묶고 포트·CIDR은 묶지 못한다(EC2 서비스 권한 참조, 12-18 확인). 그래서 규칙 추가 권한은 부여 함수 역할에만 두고, 부여 함수를 거치지 않은 규칙은 타이머가 지운다.
+
+## AWS 자리(6-2b, `terraform/modules/access`)
+
+| 자원 | 내용 |
+|---|---|
+| bastion SG | ingress 인자 없음(요청 규칙은 terraform이 건드리지 않음). 출구는 RDS SG 5432와 HTTPS 443뿐. RDS SG 쪽 입구는 핵심 root `rds.tf`의 고정 규칙 |
+| bastion(기본 꺼짐) | AL2023 arm64 `t4g.nano`, 공인 서브넷, IMDSv2·홉 1, 키 쌍·SSM 세션 없음. cloud-init이 이 디렉터리의 `access_rules.py`·`bastion_timer.py`, 설정 파일, sshd 설정을 쓰고 마지막에 1분 타이머를 켠다. sshd는 `ops-access` 그룹만, 셸·TTY 없음, RDS 주소의 5432로만 터널(`PermitOpen`) |
+| 부여 함수 | `grant.handler`, python3.13 arm64, 시간 제한 120초(함수의 남은 시간 하한 60·45초와 맞춤). 환경 변수 `ACCESS_SG_ID`·`ACCESS_SCHEDULE_GROUP`·`ACCESS_SCHEDULE_ROLE_ARN`·`ACCESS_SCHEDULE_DLQ_ARN` |
+| 부여 함수 역할 | IP 읽기(`/ops/access/ip/*`), 요청 번호 표지(`/ops/access/used/*`, `ssm:Overwrite=false`만), bastion SG에만 규칙 추가(새 규칙 자원은 `ops:managed=access`·태그 키 다섯 개 조건), 생성 때 태그만, 되돌리기 삭제, 그룹 안 예약 만들기(지우기 권한 없음), 예약 역할을 Scheduler에만 넘기기 |
+| 예약 역할 | 이 계정의 `ops-access` 그룹 예약만 맡음(`aws:SourceArn`·`aws:SourceAccount`). bastion SG 규칙 삭제, 실패 큐 보내기 |
+| bastion 역할 | 규칙 조회, bastion SG 규칙 삭제 |
+| access-apply 호출 역할 | main의 `access-apply.yml`이 `access-apply` 환경 승인 뒤에만 맡음. 부여 함수 호출 하나 |
+| 실패 큐·알람 | 예약이 재시도까지 실패하면 SQS로, 메시지가 생기면 CloudWatch 알람(알림 대상은 비어 있고 6-2c ops-sweep이 상태를 읽음) |
+
+세 역할(부여 함수·예약·bastion)은 모두 `ec2:ModifySecurityGroupRules`·설명 바꾸기·태그 지우기와 생성 때 밖의 `ec2:CreateTags`를 거부한다. 계정 전체는 SCP가 없어 막지 못하므로, 다른 주체가 바꾼 규칙은 타이머·ops-sweep이 내용으로 걸러낸다.
 
 ## 시험
 
@@ -39,4 +54,15 @@ python3 -m unittest discover -s ops/access/tests
 ```
 
 boto3와 aws CLI는 부르지 않는다. 가짜 클라이언트로 호출 모양과 오류 코드 처리까지 본다. Python 3.9 호환(bastion Amazon Linux 2023 기본 python3).
-실물에서 확인할 것(3.5 리허설): EC2 범용 대상 1회 예약이 실제로 규칙을 지우는지, ingress 인자 없는 bastion SG에 규칙이 있어도 terraform plan 변경이 0인지.
+접근 모듈은 가짜 provider로 시험한다(정책 문서, bastion 기본 꺼짐·잠금, 설정 파일 순서, 입력 거절):
+
+```bash
+cd terraform/modules/access && terraform init -backend=false && terraform test
+```
+
+실물에서 확인할 것(3.5 리허설):
+- EC2 범용 대상 1회 예약이 실제로 규칙을 지우는지(Input 키 대소문자 포함)
+- ingress 인자 없는 bastion SG에 규칙이 있어도 terraform plan 변경이 0인지
+- `ssm:Overwrite=false` 조건으로 표지가 써지는지(조건이 안 맞으면 함수가 `claim`으로 거절하므로 열리지는 않음)
+- 태그 조건이 붙은 규칙 생성이 실제로 허용되는지
+- bastion cloud-init·sshd·타이머가 켜지는지

@@ -27,7 +27,8 @@ DESCRIBE_WAITS = (0, 1, 2, 4)  # 막 만든 규칙 조회의 최종 일관성 �
 # 규칙 생성 + 예약 생성이 최악에도 끝나야 "예약 없는 규칙"이 생기지 않는다.
 MIN_LEFT_BEFORE_CLAIM = 60
 MIN_LEFT_BEFORE_CREATE = 45
-CONFIG_ENV = {"group_id": "ACCESS_SG_ID", "schedule_group": "ACCESS_SCHEDULE_GROUP", "schedule_role_arn": "ACCESS_SCHEDULE_ROLE_ARN"}
+CONFIG_ENV = {"group_id": "ACCESS_SG_ID", "schedule_group": "ACCESS_SCHEDULE_GROUP", "schedule_role_arn": "ACCESS_SCHEDULE_ROLE_ARN",
+              "dlq_arn": "ACCESS_SCHEDULE_DLQ_ARN"}
 
 
 class Refused(Exception):
@@ -214,7 +215,8 @@ def grant(event: Any, aws: Any, now: dt.datetime, cfg: Dict[str, str], sleep: Ca
         return dict(base, outcome="failed", step=step, reason=reason, rule_id=rule_id, rule_left=left)
 
     try:
-        aws.create_schedule(cfg["schedule_group"], schedule, ar.utc_text(expires), gid, rule_id, cfg["schedule_role_arn"])
+        aws.create_schedule(cfg["schedule_group"], schedule, ar.utc_text(expires), gid, rule_id, cfg["schedule_role_arn"],
+                            cfg["dlq_arn"])
     except Exception as e:  # noqa: BLE001
         _log("create_schedule", e)
         return undo("schedule", "회수 예약 실패: " + _short(e))
@@ -274,15 +276,18 @@ class Boto3Aws:
             raise RuntimeError(f"만든 규칙 수가 1이 아님({len(rules)})")
         return rules[0]["SecurityGroupRuleId"]
 
-    def create_schedule(self, group: str, name: str, at_utc: str, group_id: str, rule_id: str, role_arn: str) -> None:
+    def create_schedule(self, group: str, name: str, at_utc: str, group_id: str, rule_id: str, role_arn: str,
+                        dlq_arn: str) -> None:
+        """회수 1회 예약. 재시도까지 실패하면 실패 큐(6-2b의 SQS, 알람 연결)로 간다. 설명은 ASCII(서비스 문구 제약 회피)."""
         self.scheduler.create_schedule(
             Name=name, GroupName=group,
             ScheduleExpression=f"at({at_utc[:-1]})", ScheduleExpressionTimezone="UTC",
             FlexibleTimeWindow={"Mode": "OFF"}, ActionAfterCompletion="DELETE",
-            Description=f"접근 규칙 회수 {name}",
+            Description=f"ops access revoke {name}",
             Target={"Arn": SCHEDULE_TARGET, "RoleArn": role_arn,
                     "Input": json.dumps({"GroupId": group_id, "SecurityGroupRuleIds": [rule_id]}),
-                    "RetryPolicy": {"MaximumRetryAttempts": 5, "MaximumEventAgeInSeconds": 3600}})
+                    "RetryPolicy": {"MaximumRetryAttempts": 5, "MaximumEventAgeInSeconds": 3600},
+                    "DeadLetterConfig": {"Arn": dlq_arn}})
 
     def delete_schedule(self, group: str, name: str) -> None:
         try:

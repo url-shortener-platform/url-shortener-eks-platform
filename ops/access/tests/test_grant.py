@@ -12,7 +12,7 @@ import grant as g  # noqa: E402
 NOW = dt.datetime(2026, 12, 18, 6, 0, 0, 500000, tzinfo=dt.timezone.utc)
 IP, SALT, RID, ALIAS = "8.8.8.8/32", "c0ffee" * 6, "op-0123abcd", "jh-home"
 NOT_AFTER = "2026-12-18T06:30:00Z"
-CFG = {"group_id": "sg-bastion", "schedule_group": "ops-access", "schedule_role_arn": "arn:role/sched"}
+CFG = {"group_id": "sg-bastion", "schedule_group": "ops-access", "schedule_role_arn": "arn:role/sched", "dlq_arn": "arn:sqs/dlq"}
 
 
 SLEPT, LOGS = [], []
@@ -69,9 +69,9 @@ class FakeAws:
                            "Tags": [{"Key": k, "Value": v} for k, v in tags.items()]}
         return rid
 
-    def create_schedule(self, group, name, at, gid, rule_id, role):
+    def create_schedule(self, group, name, at, gid, rule_id, role, dlq):
         self._maybe_fail("create_schedule")
-        self.schedules[name] = {"group": group, "at": at, "gid": gid, "rule_id": rule_id, "role": role}
+        self.schedules[name] = {"group": group, "at": at, "gid": gid, "rule_id": rule_id, "role": role, "dlq": dlq}
 
     def delete_schedule(self, group, name):
         self._maybe_fail("delete_schedule")
@@ -110,7 +110,7 @@ class GrantTest(unittest.TestCase):
         self.assertNotIn("8.8.8.8", rule["Description"])
         self.assertEqual(aws.schedules["ops-access-" + RID],
                          {"group": "ops-access", "at": "2026-12-18T07:00:00Z", "gid": "sg-bastion", "rule_id": res["rule_id"],
-                          "role": CFG["schedule_role_arn"]})
+                          "role": CFG["schedule_role_arn"], "dlq": CFG["dlq_arn"]})
         self.assertNotIn("8.8.8.8", json.dumps(res) + aws.claim_body)
 
     def test_refused_inputs_create_nothing(self):
@@ -351,12 +351,14 @@ class Boto3AwsTest(unittest.TestCase):
         self.assertEqual(perm["IpPermissions"], [{"IpProtocol": "tcp", "FromPort": 22, "ToPort": 22,
                                                   "IpRanges": [{"CidrIp": IP, "Description": "ops access x"}]}])
         self.assertEqual(perm["TagSpecifications"], [{"ResourceType": "security-group-rule", "Tags": [{"Key": "ops:rid", "Value": RID}]}])
-        aws.create_schedule("ops-access", "ops-access-" + RID, "2026-12-18T07:00:00Z", "sg-b", "sgr-9", "arn:role")
+        aws.create_schedule("ops-access", "ops-access-" + RID, "2026-12-18T07:00:00Z", "sg-b", "sgr-9", "arn:role", "arn:dlq")
         s = sch.calls[0][1]
         self.assertEqual((s["ScheduleExpression"], s["ScheduleExpressionTimezone"], s["ActionAfterCompletion"]),
                          ("at(2026-12-18T07:00:00)", "UTC", "DELETE"))
         self.assertEqual(s["Target"]["Arn"], "arn:aws:scheduler:::aws-sdk:ec2:revokeSecurityGroupIngress")
         self.assertEqual(json.loads(s["Target"]["Input"]), {"GroupId": "sg-b", "SecurityGroupRuleIds": ["sgr-9"]})
+        self.assertEqual(s["Target"]["DeadLetterConfig"], {"Arn": "arn:dlq"})
+        self.assertTrue(s["Description"].isascii())
         ec2.responses["describe_security_group_rules"] = {"SecurityGroupRules": [
             {"SecurityGroupRuleId": "sgr-9", "GroupId": "sg-b", "Tags": [{"Key": "ops:rid", "Value": RID}]},
             {"SecurityGroupRuleId": "sgr-8", "GroupId": "sg-b", "Tags": [{"Key": "ops:rid", "Value": "op-ffffffff"}]},
