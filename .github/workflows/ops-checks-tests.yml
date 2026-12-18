@@ -1,6 +1,6 @@
 name: ops 검사 코드 시험
 
-# 카탈로그·검사 코드(ops/)와 값 검증 모듈을 바꾸는 PR에서 그 코드 자체를 시험한다(비밀값 없음).
+# 카탈로그·검사 코드(ops/)·접근 부여 코드(ops/access/)와 값 검증 모듈을 바꾸는 PR에서 그 코드 자체를 시험한다(비밀값 없음).
 on:
   pull_request:
     paths:
@@ -32,11 +32,12 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: PyYAML(해시 고정) 설치 후 검사 코드 시험
+      - name: PyYAML(해시 고정) 설치 후 검사 코드·접근 부여 코드 시험
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --quiet --require-hashes --only-binary=:all: -r ops/checks/requirements.lock
           "$RUNNER_TEMP/venv/bin/python" -m unittest discover -s ops/checks/tests -v
+          "$RUNNER_TEMP/venv/bin/python" -m unittest discover -s ops/access/tests -v
           "$RUNNER_TEMP/venv/bin/python" ops/checks/preflight.py --mode pr
       - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
         with:

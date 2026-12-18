@@ -1,0 +1,264 @@
+"""bastion 1분 타이머 시험(가짜 AWS·가짜 계정, 네트워크 없음, ops-agent 6단계-2a)."""
+import datetime as dt
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import access_rules as ar  # noqa: E402
+import bastion_timer as bt  # noqa: E402
+
+NOW = dt.datetime(2026, 12, 18, 6, 0, 0, tzinfo=dt.timezone.utc)
+
+
+def rule(rule_id, rid="op-0123abcd", minutes_left=50, **kw):
+    r = {"SecurityGroupRuleId": rule_id, "GroupId": "sg-b", "IsEgress": False, "IpProtocol": "tcp", "FromPort": 22,
+         "ToPort": 22, "CidrIpv4": "8.8.8.8/32",
+         "Tags": [{"Key": k, "Value": v} for k, v in ar.access_tags(
+             rid, NOW - dt.timedelta(minutes=10), NOW + dt.timedelta(minutes=minutes_left), "55").items()]}
+    r.update(kw)
+    return r
+
+
+class FakeAws:
+    def __init__(self, rules, fail_list=None, fail_revoke=()):
+        self.rules, self.fail_list, self.fail_revoke, self.revoked = list(rules), fail_list, set(fail_revoke), []
+
+    def list_rules(self, gid):
+        if self.fail_list:
+            raise self.fail_list
+        return list(self.rules)
+
+    def revoke(self, gid, rule_id):
+        if rule_id in self.fail_revoke:
+            raise RuntimeError("Throttling for 8.8.8.8/32")
+        self.revoked.append(rule_id)
+
+
+class FakeLocal:
+    def __init__(self, accounts, already_locked=()):
+        self.accounts, self.already, self.locked = list(accounts), set(already_locked), []
+
+    def list_accounts(self):
+        return [a for a in self.accounts if ar.RID_RE.match(a)]
+
+    def lock(self, name):
+        if name in self.already:
+            return False
+        self.locked.append(name)
+        return True
+
+
+class RunOnceTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = os.path.join(self.tmp.name, "sub", "state.json")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_revokes_invalid_keeps_valid_and_locks_orphans(self):
+        aws = FakeAws([rule("sgr-ok"), rule("sgr-old", rid="op-aaaabbbb", minutes_left=0),
+                       rule("sgr-wide", rid="op-ccccdddd", CidrIpv4="0.0.0.0/0"),
+                       rule("sgr-hand", Tags=[]),
+                       {"SecurityGroupRuleId": "sgr-egress", "GroupId": "sg-b", "IsEgress": True, "IpProtocol": "-1",
+                        "CidrIpv4": "0.0.0.0/0"}])
+        local = FakeLocal(["op-0123abcd", "op-aaaabbbb", "op-ccccdddd", "ec2-user"])
+        rep = bt.run_once(aws, local, "sg-b", NOW, self.state)
+        self.assertEqual(sorted(aws.revoked), ["sgr-hand", "sgr-old", "sgr-wide"])
+        self.assertEqual(local.locked, ["op-aaaabbbb", "op-ccccdddd"])
+        self.assertEqual(rep["live"], ["op-0123abcd"])
+        self.assertNotIn("8.8.8.8", json.dumps(rep, ensure_ascii=False))
+        self.assertNotIn("0.0.0.0", json.dumps(rep, ensure_ascii=False))
+
+    def test_revoke_error_is_reported_masked_and_others_continue(self):
+        aws = FakeAws([rule("sgr-a", minutes_left=0), rule("sgr-b", minutes_left=0)], fail_revoke={"sgr-a"})
+        rep = bt.run_once(aws, FakeLocal([]), "sg-b", NOW, self.state)
+        self.assertEqual(aws.revoked, ["sgr-b"])
+        self.assertEqual([e["rule_id"] for e in rep["revoke_errors"]], ["sgr-a"])
+        self.assertNotIn("8.8.8.8", json.dumps(rep, ensure_ascii=False))
+
+    def test_already_locked_account_not_reported_again(self):
+        rep = bt.run_once(FakeAws([]), FakeLocal(["op-aaaabbbb"], already_locked={"op-aaaabbbb"}), "sg-b", NOW, self.state)
+        self.assertEqual(rep["locked"], [])
+
+    def test_lookup_failure_uses_fresh_state_then_locks_all_when_stale(self):
+        bt.run_once(FakeAws([rule("sgr-ok", minutes_left=3)]), FakeLocal([]), "sg-b", NOW, self.state)
+        broken = FakeAws([], fail_list=RuntimeError("RequestLimitExceeded"))
+        local = FakeLocal(["op-0123abcd", "op-eeeeffff"])
+        rep = bt.run_once(broken, local, "sg-b", NOW + dt.timedelta(minutes=1), self.state)
+        self.assertEqual((rep["using"], local.locked), ("stored", ["op-eeeeffff"]))
+        local = FakeLocal(["op-0123abcd"])
+        bt.run_once(broken, local, "sg-b", NOW + dt.timedelta(minutes=4), self.state)  # 저장된 만료(3분)가 지남
+        self.assertEqual(local.locked, ["op-0123abcd"])
+        bt.run_once(FakeAws([rule("sgr-ok")]), FakeLocal([]), "sg-b", NOW, self.state)
+        local = FakeLocal(["op-0123abcd"])
+        rep = bt.run_once(broken, local, "sg-b", NOW + dt.timedelta(minutes=6), self.state)  # 상태가 5분 넘게 오래됨
+        self.assertTrue(rep["using"].startswith("none"))
+        self.assertEqual(local.locked, ["op-0123abcd"])
+
+    def test_lookup_failure_without_state_locks_all(self):
+        local = FakeLocal(["op-0123abcd", "op-aaaabbbb"])
+        rep = bt.run_once(FakeAws([], fail_list=RuntimeError("x")), local, "sg-b", NOW, self.state)
+        self.assertEqual(local.locked, ["op-0123abcd", "op-aaaabbbb"])
+        self.assertIn("lookup_error", rep)
+
+    def test_unexpected_error_in_decision_locks_all(self):
+        local = FakeLocal(["op-0123abcd"])
+        rep = bt.run_once(FakeAws([rule("sgr-ok"), "이상한 값"]), local, "sg-b", NOW, self.state)
+        self.assertIn("lookup_error", rep)
+        self.assertEqual(local.locked, ["op-0123abcd"])
+
+    def test_core_allowlist(self):
+        mon = rule("sgr-mon", Tags=[{"Key": "ops:managed", "Value": "core"}], CidrIpv4=None, FromPort=9100, ToPort=9100,
+                   ReferencedGroupInfo={"GroupId": "sg-mon"})
+        aws = FakeAws([mon])
+        bt.run_once(aws, FakeLocal([]), "sg-b", NOW, self.state, ["sg-mon"])
+        self.assertEqual(aws.revoked, [])
+        bt.run_once(aws, FakeLocal([]), "sg-b", NOW, self.state)
+        self.assertEqual(aws.revoked, ["sgr-mon"])
+
+    def test_load_config(self):
+        path = os.path.join(self.tmp.name, "config.json")
+        for body, ok in [(json.dumps({"region": "ap-northeast-2", "group_id": "sg-b", "core_sources": ["sg-mon"]}), True),
+                         (json.dumps({"region": "ap-northeast-2", "group_id": "sg-b"}), True),
+                         (json.dumps({"region": "ap-northeast-2", "group_id": "x"}), False),
+                         (json.dumps({"region": "ap-northeast-2", "group_id": "sg-b", "core_sources": "sg-mon"}), False),
+                         ("{", False)]:
+            with open(path, "w") as f:
+                f.write(body)
+            aws, gid, core = bt.load(path)
+            self.assertEqual(isinstance(aws, bt.AwsCli), ok, body)
+            if not ok:
+                local = FakeLocal(["op-0123abcd"])
+                rep = bt.run_once(aws, local, gid, NOW + dt.timedelta(hours=1), self.state, core)
+                self.assertEqual(local.locked, ["op-0123abcd"], body)
+                self.assertIn("설정 파일 오류", rep["lookup_error"])
+        aws, gid, core = bt.load(os.path.join(self.tmp.name, "없음.json"))
+        self.assertIsInstance(aws, bt._BrokenConfig)
+
+    def test_corrupt_or_future_state_is_ignored(self):
+        os.makedirs(os.path.dirname(self.state))
+        for body in ["{", json.dumps({"at": "2026-12-18T07:00:00Z", "live": {"op-0123abcd": "2026-12-18T08:00:00Z"}}),
+                     json.dumps({"at": "2026-12-18T06:00:00Z", "live": ["op-0123abcd"]})]:
+            with open(self.state, "w") as f:
+                f.write(body)
+            local = FakeLocal(["op-0123abcd"])
+            bt.run_once(FakeAws([], fail_list=RuntimeError("x")), local, "sg-b", NOW, self.state)
+            self.assertEqual(local.locked, ["op-0123abcd"], body)
+
+
+def done(code=0, out="", err=""):
+    return subprocess.CompletedProcess([], code, out, err)
+
+
+class CliAdapterTest(unittest.TestCase):
+    def test_aws_cli_list_and_revoke(self):
+        calls = []
+
+        def run(cmd):
+            calls.append(cmd)
+            if "describe-security-group-rules" in cmd:
+                return done(out=json.dumps({"SecurityGroupRules": [rule("sgr-1"), rule("sgr-x", GroupId="sg-other")]}))
+            if cmd[-1] == "sgr-gone":
+                return done(254, err="An error occurred (InvalidSecurityGroupRuleId.NotFound) when calling ...")
+            if cmd[-1] == "sgr-bad":
+                return done(254, err="An error occurred (UnauthorizedOperation) peer 8.8.8.8/32")
+            return done()
+        aws = bt.AwsCli("ap-northeast-2", run)
+        self.assertEqual([r["SecurityGroupRuleId"] for r in aws.list_rules("sg-b")], ["sgr-1"])
+        self.assertEqual(calls[0][:7], ["aws", "--no-cli-pager", "--region", "ap-northeast-2", "--output", "json", "ec2"])
+        self.assertIn("Name=group-id,Values=sg-b", calls[0])
+        aws.revoke("sg-b", "sgr-1")
+        self.assertEqual(calls[-1][-4:], ["--group-id", "sg-b", "--security-group-rule-ids", "sgr-1"])
+        aws.revoke("sg-b", "sgr-gone")
+        with self.assertRaises(RuntimeError) as cm:
+            aws.revoke("sg-b", "sgr-bad")
+        self.assertNotIn("8.8.8.8", str(cm.exception))
+
+    def test_aws_cli_bad_output_raises(self):
+        with self.assertRaises(RuntimeError):
+            bt.AwsCli("r", lambda cmd: done(out=json.dumps({"x": 1}))).list_rules("sg-b")
+        with self.assertRaises(RuntimeError):
+            bt.AwsCli("r", lambda cmd: done(1, err="boom")).list_rules("sg-b")
+
+    def test_local_accounts_lock_kills_sessions(self):
+        with tempfile.TemporaryDirectory() as d:
+            pw, sh = os.path.join(d, "passwd"), os.path.join(d, "shadow")
+            with open(pw, "w") as f:
+                f.write("root:x:0:0::/root:/bin/bash\nop-0123abcd:x:1001:1001::/home/op-0123abcd:/sbin/nologin\n"
+                        "op-aaaabbbb:x:1002:1002::/home/x:/sbin/nologin\nop-ccccdddd:x:1004:1004::/:/sbin/nologin\n"
+                        "op-bad:x:1003:1003::/:/bin/sh\n")
+            with open(sh, "w") as f:
+                # op-0123abcd: useradd 기본 '!!'(비밀번호만 없음, 만료일 없음) → 잠긴 것이 아님
+                # op-aaaabbbb: 잠금 + 만료일 1 → 이미 잠김, op-ccccdddd: '!'지만 만료일 없음 → 잠긴 것이 아님
+                f.write("root:*:1::::::\nop-0123abcd:!!:20000:0:99999:7:::\nop-aaaabbbb:!!:20000:0:99999:7::1:\n"
+                        "op-ccccdddd:!:20000::::::\n")
+            calls = []
+            busy = {"op-aaaabbbb"}
+
+            def run(cmd):
+                calls.append(cmd)
+                if cmd[0] == "pkill":
+                    return done(0 if cmd[-1] in busy else 1)
+                return done()
+            local = bt.LocalAccounts(run, pw, sh)
+            self.assertEqual(local.list_accounts(), ["op-0123abcd", "op-aaaabbbb", "op-ccccdddd"])
+            self.assertTrue(local.lock("op-0123abcd"))  # '!!' 기본 계정도 만료일을 건다
+            self.assertEqual(calls, [["usermod", "--lock", "--expiredate", "1", "op-0123abcd"], ["pkill", "-KILL", "-u", "op-0123abcd"]])
+            calls.clear()
+            self.assertTrue(local.lock("op-ccccdddd"))
+            self.assertEqual(calls[0][0], "usermod")
+            calls.clear()
+            self.assertTrue(local.lock("op-aaaabbbb"))  # 이미 잠겼지만 세션이 남음 → 끊음
+            self.assertEqual(calls, [["pkill", "-KILL", "-u", "op-aaaabbbb"]])
+            busy.clear()
+            calls.clear()
+            self.assertFalse(local.lock("op-aaaabbbb"))  # 이미 잠김·프로세스 없음
+            self.assertEqual(calls, [["pkill", "-KILL", "-u", "op-aaaabbbb"]])
+            with self.assertRaises(ValueError):
+                local.lock("root")
+
+    def test_pkill_error_raises_after_lock(self):
+        with tempfile.TemporaryDirectory() as d:
+            sh = os.path.join(d, "shadow")
+            with open(sh, "w") as f:
+                f.write("op-0123abcd:!!:1::::::\n")
+            calls = []
+
+            def run(cmd):
+                calls.append(cmd)
+                return done(3, err="fatal") if cmd[0] == "pkill" else done()
+            with self.assertRaises(RuntimeError):
+                bt.LocalAccounts(run, shadow=sh).lock("op-0123abcd")
+            self.assertEqual(calls[0][0], "usermod")  # 잠금이 먼저
+
+    def test_usermod_failure_still_kills_sessions(self):
+        with tempfile.TemporaryDirectory() as d:
+            sh = os.path.join(d, "shadow")
+            with open(sh, "w") as f:
+                f.write("op-0123abcd:!!:1::::::\n")
+            for mode in ["rc", "raise", "no-shadow"]:
+                calls = []
+
+                def run(cmd):
+                    calls.append(cmd[0])
+                    if cmd[0] == "pkill":
+                        return done(0)
+                    if mode == "raise":
+                        raise subprocess.TimeoutExpired(cmd, 40)
+                    return done(0 if mode == "no-shadow" else 6, err="cannot lock /etc/passwd")
+                local = bt.LocalAccounts(run, shadow=sh if mode != "no-shadow" else os.path.join(d, "없음"))
+                if mode == "no-shadow":
+                    self.assertTrue(local.lock("op-0123abcd"))  # shadow를 못 읽으면 잠그는 쪽으로
+                else:
+                    with self.assertRaises(RuntimeError):
+                        local.lock("op-0123abcd")
+                self.assertEqual(calls, ["usermod", "pkill"], mode)
+
+if __name__ == "__main__":
+    unittest.main()
