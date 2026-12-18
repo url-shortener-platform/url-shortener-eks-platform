@@ -82,6 +82,30 @@ class RunOnceTest(unittest.TestCase):
         self.assertEqual([e["rule_id"] for e in rep["revoke_errors"]], ["sgr-a"])
         self.assertNotIn("8.8.8.8", json.dumps(rep, ensure_ascii=False))
 
+    def test_locks_before_revoking(self):
+        order = []
+
+        class SlowAws(FakeAws):
+            def revoke(self, gid, rule_id):
+                order.append("revoke")
+                FakeAws.revoke(self, gid, rule_id)
+
+        class OrderLocal(FakeLocal):
+            def lock(self, name):
+                order.append("lock")
+                return FakeLocal.lock(self, name)
+        rep = bt.run_once(SlowAws([rule("sgr-old", minutes_left=0)]), OrderLocal(["op-0123abcd"]), "sg-b", NOW, self.state)
+        self.assertEqual(order, ["lock", "revoke"])
+        self.assertEqual(rep["locked"], ["op-0123abcd"])
+
+    def test_account_list_failure_still_revokes(self):
+        class BrokenLocal(FakeLocal):
+            def list_accounts(self):
+                raise OSError("passwd")
+        aws = FakeAws([rule("sgr-old", minutes_left=0)])
+        rep = bt.run_once(aws, BrokenLocal([]), "sg-b", NOW, self.state)
+        self.assertEqual((aws.revoked, rep["lock_errors"][0]["account"]), (["sgr-old"], "*"))
+
     def test_already_locked_account_not_reported_again(self):
         rep = bt.run_once(FakeAws([]), FakeLocal(["op-aaaabbbb"], already_locked={"op-aaaabbbb"}), "sg-b", NOW, self.state)
         self.assertEqual(rep["locked"], [])
@@ -171,7 +195,8 @@ class CliAdapterTest(unittest.TestCase):
             return done()
         aws = bt.AwsCli("ap-northeast-2", run)
         self.assertEqual([r["SecurityGroupRuleId"] for r in aws.list_rules("sg-b")], ["sgr-1"])
-        self.assertEqual(calls[0][:7], ["aws", "--no-cli-pager", "--region", "ap-northeast-2", "--output", "json", "ec2"])
+        self.assertEqual(calls[0][:11], ["aws", "--no-cli-pager", "--cli-connect-timeout", "5", "--cli-read-timeout", "10",
+                                         "--region", "ap-northeast-2", "--output", "json", "ec2"])
         self.assertIn("Name=group-id,Values=sg-b", calls[0])
         aws.revoke("sg-b", "sgr-1")
         self.assertEqual(calls[-1][-4:], ["--group-id", "sg-b", "--security-group-rule-ids", "sgr-1"])

@@ -205,7 +205,8 @@ def grant(event: Any, aws: Any, now: dt.datetime, cfg: Dict[str, str], sleep: Ca
 
     def undo(step: str, reason: str, uncertain: bool = False) -> Dict[str, Any]:
         # 회수 예약은 지우지 않는다: 규칙 삭제가 실패했거나 조회 지연으로 규칙이 남았을 때의 뒷받침이다.
-        # 규칙이 이미 없으면 예약은 만료 때 한 번 실패하고 끝난다(해 없음).
+        # 규칙이 이미 없으면 예약은 만료 때 InvalidSecurityGroupRuleId.NotFound로 실패해 실패 큐로 간다.
+        # 그 메시지는 "이미 지워짐"으로 무해하다. ops-sweep(6-2c)이 실패 큐를 비우며 NotFound를 무해로 가른다.
         left: Any = "unknown" if uncertain else False
         try:
             aws.revoke(gid, rule_id)

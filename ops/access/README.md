@@ -36,16 +36,26 @@ IAM은 SG까지만 묶고 포트·CIDR은 묶지 못한다(EC2 서비스 권한 
 
 | 자원 | 내용 |
 |---|---|
-| bastion SG | ingress 인자 없음(요청 규칙은 terraform이 건드리지 않음). 출구는 RDS SG 5432와 HTTPS 443뿐. RDS SG 쪽 입구는 핵심 root `rds.tf`의 고정 규칙 |
-| bastion(기본 꺼짐) | AL2023 arm64 `t4g.nano`, 공인 서브넷, IMDSv2·홉 1, 키 쌍·SSM 세션 없음. cloud-init이 이 디렉터리의 `access_rules.py`·`bastion_timer.py`, 설정 파일, sshd 설정을 쓰고 마지막에 1분 타이머를 켠다. sshd는 `ops-access` 그룹만, 셸·TTY 없음, RDS 주소의 5432로만 터널(`PermitOpen`) |
+| bastion SG | ingress 인자 없음(요청 규칙은 terraform이 건드리지 않음). 출구는 RDS SG 5432와 HTTPS 443뿐. RDS SG 쪽 입구는 핵심 root `rds.tf`의 고정 규칙. 교체할 때는 새 SG를 먼저 만든다(`create_before_destroy`) |
+| bastion(기본 꺼짐) | AL2023 arm64 `t4g.nano`, 공인 서브넷, IMDSv2·홉 1. 키 쌍이 없고, EC2 Instance Connect는 지우며 SSM 에이전트는 막는다. cloud-init이 이 디렉터리의 `access_rules.py`·`bastion_timer.py`, 설정 파일, sshd 설정을 쓰고 마지막에 1분 타이머를 켠다. sshd는 `ops-access` 그룹만 받고, 셸·TTY 없이 RDS 주소의 5432로만 터널을 연다(`PermitOpen`). 타이머가 비정상으로 끝나면(잡지 못한 예외·50초 시간 제한·import 실패) 비상 유닛이 모든 요청 계정을 잠그고 세션을 끊는다. 처리한 오류는 종료 코드 3이고 비상 유닛을 부르지 않는다 |
 | 부여 함수 | `grant.handler`, python3.13 arm64, 시간 제한 120초(함수의 남은 시간 하한 60·45초와 맞춤). 환경 변수 `ACCESS_SG_ID`·`ACCESS_SCHEDULE_GROUP`·`ACCESS_SCHEDULE_ROLE_ARN`·`ACCESS_SCHEDULE_DLQ_ARN` |
 | 부여 함수 역할 | IP 읽기(`/ops/access/ip/*`), 요청 번호 표지(`/ops/access/used/*`, `ssm:Overwrite=false`만), bastion SG에만 규칙 추가(새 규칙 자원은 `ops:managed=access`·태그 키 다섯 개 조건), 생성 때 태그만, 되돌리기 삭제, 그룹 안 예약 만들기(지우기 권한 없음), 예약 역할을 Scheduler에만 넘기기 |
 | 예약 역할 | 이 계정의 `ops-access` 그룹 예약만 맡음(`aws:SourceArn`·`aws:SourceAccount`). bastion SG 규칙 삭제, 실패 큐 보내기 |
 | bastion 역할 | 규칙 조회, bastion SG 규칙 삭제 |
 | access-apply 호출 역할 | main의 `access-apply.yml`이 `access-apply` 환경 승인 뒤에만 맡음. 부여 함수 호출 하나 |
-| 실패 큐·알람 | 예약이 재시도까지 실패하면 SQS로, 메시지가 생기면 CloudWatch 알람(알림 대상은 비어 있고 6-2c ops-sweep이 상태를 읽음) |
+| 실패 큐·알람 | 예약이 재시도까지 실패하면 SQS로 간다. 새 메시지가 들어올 때마다 CloudWatch 알람이 울린다(`NumberOfMessagesSent`). 규칙이 이미 지워진 뒤의 예약(부여 되돌리기, 타이머가 먼저 지움)도 NotFound로 여기 오며 무해하다. 알림 대상은 비어 있고 6-2c ops-sweep이 큐를 비우며 가른다 |
 
 세 역할(부여 함수·예약·bastion)은 모두 `ec2:ModifySecurityGroupRules`·설명 바꾸기·태그 지우기와 생성 때 밖의 `ec2:CreateTags`를 거부한다. 계정 전체는 SCP가 없어 막지 못하므로, 다른 주체가 바꾼 규칙은 타이머·ops-sweep이 내용으로 걸러낸다.
+
+타이머는 계정 잠금·세션 끊기를 규칙 삭제보다 먼저 한다. aws 호출은 하나에 연결 5초·읽기 10초, 재시도 2회로 묶는다. 그래서 규칙 삭제가 느려 시간 제한에 걸려도 잠금은 이미 끝나 있다.
+
+## 6-2c에서 정할 것·할 것
+
+- 요청 계정 `op-xxxxxxxx`와 그 공개키를 bastion에 넣는 경로를 정해야 한다. 지금 bastion에는 들어가는 길이 없다. 계정은 `ops-access` 그룹에 넣고, 키는 root 소유 `/etc/ssh/authorized_keys/<계정>`에 둔다. 계정은 타이머가 그 요청의 규칙을 볼 수 있게 된 뒤에 만든다(그 전에 만들면 타이머가 바로 잠근다).
+- `access-apply.yml`의 함수 호출은 `--cli-read-timeout 150`과 `AWS_MAX_ATTEMPTS=1`로 한다. CLI 기본 읽기 제한(60초)에 걸려 재시도하면, 두 번째 호출은 `refused`(요청 번호 사용됨)로 끝나지만 첫 호출은 `granted`일 수 있다.
+- ops-sweep이 실패 큐를 비운다. `InvalidSecurityGroupRuleId.NotFound`는 무해로 보고, 그 밖의 실패는 Slack에 알린다.
+- 요청 번호 표지 `/ops/access/used/*`는 not_after(최대 60분)가 지나면 다시 쓸 일이 없다. ops-sweep이 이틀 지난 것을 지운다(Standard 파라미터 수 한도).
+- 밖에서 볼 수 있는 타이머 heartbeat(후보: `cloudwatch:namespace` 조건을 붙인 PutMetricData와, bastion이 켜져 있을 때만 있는 알람)
 
 ## 시험
 
@@ -65,4 +75,5 @@ cd terraform/modules/access && terraform init -backend=false && terraform test
 - ingress 인자 없는 bastion SG에 규칙이 있어도 terraform plan 변경이 0인지
 - `ssm:Overwrite=false` 조건으로 표지가 써지는지(조건이 안 맞으면 함수가 `claim`으로 거절하므로 열리지는 않음)
 - 태그 조건이 붙은 규칙 생성이 실제로 허용되는지
-- bastion cloud-init·sshd·타이머가 켜지는지
+- bastion cloud-init·sshd·타이머가 켜지는지, EC2 Instance Connect 제거·SSM 에이전트 막힘, 타이머를 일부러 실패시키면 비상 유닛이 도는지
+- user_data 크기(지금 약 14.5KB, 한도 16KB). 넘으면 user_data 전체를 gzip으로 바꾼다

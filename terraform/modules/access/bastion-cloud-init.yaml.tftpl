@@ -45,14 +45,40 @@ write_files:
       Description=ops access: remove unapproved bastion SG rules, lock expired request accounts
       After=network-online.target
       Wants=network-online.target
+      OnFailure=ops-access-failsafe.service
 
       [Service]
       Type=oneshot
+      Environment=AWS_MAX_ATTEMPTS=2
+      Environment=AWS_RETRY_MODE=standard
       ExecStart=/usr/bin/python3 -I /opt/ops-access/bastion_timer.py --config /etc/ops-access/config.json --state /var/lib/ops-access/state.json
+      # 3 = errors the timer handled itself (accounts were still judged). Crash, timeout or import error -> failsafe.
+      SuccessExitStatus=3
       StateDirectory=ops-access
       TimeoutStartSec=50
       NoNewPrivileges=yes
       PrivateTmp=yes
+  # Fail closed: if a timer run fails, lock every request account and kill its sessions.
+  - path: /opt/ops-access/failsafe.sh
+    owner: root:root
+    permissions: "0755"
+    content: |
+      #!/bin/sh
+      getent passwd | cut -d: -f1 | grep -E '^op-[0-9a-f]{8}$' | while read -r u; do
+        usermod --lock --expiredate 1 "$u"
+        pkill -KILL -u "$u"
+      done
+      exit 0
+  - path: /etc/systemd/system/ops-access-failsafe.service
+    owner: root:root
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=ops access failsafe: lock every request account after a failed timer run
+
+      [Service]
+      Type=oneshot
+      ExecStart=/bin/sh /opt/ops-access/failsafe.sh
   - path: /etc/systemd/system/ops-access-timer.timer
     owner: root:root
     permissions: "0644"
@@ -68,8 +94,12 @@ write_files:
       [Install]
       WantedBy=timers.target
 runcmd:
+  # No admin side doors: EC2 Instance Connect adds an AuthorizedKeysCommand on the sshd command line,
+  # and the SSM agent could open sessions if Default Host Management is on in the account.
+  - [sh, -c, "rpm -q ec2-instance-connect && rpm -e ec2-instance-connect || true"]
+  - [systemctl, mask, --now, amazon-ssm-agent]
   - [groupadd, --system, --force, ops-access]
   - [install, -d, -o, root, -g, root, -m, "0755", /etc/ssh/authorized_keys]
-  - [sh, -c, "sshd -t && systemctl restart sshd"]
   - [systemctl, daemon-reload]
+  - [sh, -c, "sshd -t && systemctl restart sshd"]
   - [systemctl, enable, --now, ops-access-timer.timer]

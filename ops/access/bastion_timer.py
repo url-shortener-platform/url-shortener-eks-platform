@@ -23,27 +23,26 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import access_rules as ar  # noqa: E402
 
 STALE_AFTER = dt.timedelta(minutes=5)
+HANDLED_ERRORS = 3
 
 
 def run_once(aws: Any, local: Any, group_id: str, now: dt.datetime, state_path: str,
              core_sources: Sequence[str] = ()) -> Dict[str, Any]:
+    """조회·판정 → 계정 잠금·세션 끊기 → 규칙 삭제 순서. 잠금을 먼저 해서, 규칙 삭제가 느려 시간 제한(systemd)에
+    걸려도 만료 계정의 세션은 이미 끊겨 있게 한다(규칙 삭제는 1회 예약·ops-sweep도 한다)."""
     now = now.astimezone(dt.timezone.utc).replace(microsecond=0)
     report: Dict[str, Any] = {"at": ar.utc_text(now), "revoked": [], "revoke_errors": [], "locked": [], "lock_errors": []}
+    revoke: List[Tuple[str, List[str]]] = []
     try:
         rules = aws.list_rules(group_id)
         keep, revoke = ar.decide(rules, now, core_sources)
-        for rule_id, reasons in revoke:
-            try:
-                aws.revoke(group_id, rule_id)
-                report["revoked"].append({"rule_id": rule_id, "reasons": reasons})
-            except Exception as e:  # noqa: BLE001
-                report["revoke_errors"].append({"rule_id": rule_id, "reasons": reasons, "error": _err(e)})
         live = ar.live_grants(keep)
     except Exception as e:  # noqa: BLE001 - 조회·판정의 어떤 예외도 계정 잠금을 건너뛰게 두지 않는다(fail-closed)
         report["lookup_error"] = _err(e)
         stored = _stored_live(state_path, now)
         report["using"] = "stored" if stored is not None else "none(모든 요청 계정 잠금)"
         live = stored or {}
+        revoke = []
     else:
         _store_live(state_path, now, live)
         report["live"] = sorted(live)
@@ -51,13 +50,19 @@ def run_once(aws: Any, local: Any, group_id: str, now: dt.datetime, state_path: 
         accounts = local.list_accounts()
     except Exception as e:  # noqa: BLE001
         report["lock_errors"].append({"account": "*", "error": _err(e)})
-        return report
+        accounts = []
     for name in ar.accounts_to_lock(accounts, live, now):
         try:
             if local.lock(name):
                 report["locked"].append(name)
         except Exception as e:  # noqa: BLE001
             report["lock_errors"].append({"account": name, "error": _err(e)})
+    for rule_id, reasons in revoke:
+        try:
+            aws.revoke(group_id, rule_id)
+            report["revoked"].append({"rule_id": rule_id, "reasons": reasons})
+        except Exception as e:  # noqa: BLE001
+            report["revoke_errors"].append({"rule_id": rule_id, "reasons": reasons, "error": _err(e)})
     return report
 
 
@@ -103,7 +108,9 @@ class AwsCli:
         self.region, self.run = region, run
 
     def _call(self, args: List[str]) -> str:
-        p = self.run(["aws", "--no-cli-pager", "--region", self.region, "--output", "json"] + args)
+        # 호출 하나의 시간을 묶는다(연결 5초·읽기 10초, 재시도 횟수는 systemd 유닛의 AWS_MAX_ATTEMPTS=2).
+        p = self.run(["aws", "--no-cli-pager", "--cli-connect-timeout", "5", "--cli-read-timeout", "10",
+                      "--region", self.region, "--output", "json"] + args)
         if p.returncode != 0:
             raise RuntimeError(f"aws {' '.join(args[:2])} 실패({p.returncode}): {ar.mask_ips(p.stderr.strip())[:200]}")
         return p.stdout
@@ -209,7 +216,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:  # pragma: no cover - bas
     aws, group_id, core = load(a.config)
     report = run_once(aws, LocalAccounts(), group_id, dt.datetime.now(dt.timezone.utc), a.state, core)
     print(json.dumps(report, ensure_ascii=False, separators=(",", ":")))
-    return 1 if report.get("lookup_error") or report["revoke_errors"] or report["lock_errors"] else 0
+    # 처리한 오류는 3(systemd SuccessExitStatus=3: 잠금 판정은 이미 했으므로 비상 잠금을 부르지 않음).
+    # 잡지 못한 예외(1)·시간 제한·import 실패는 실패로 끝나 OnFailure의 비상 잠금(모든 요청 계정)이 돈다.
+    return HANDLED_ERRORS if report.get("lookup_error") or report["revoke_errors"] or report["lock_errors"] else 0
 
 
 if __name__ == "__main__":  # pragma: no cover

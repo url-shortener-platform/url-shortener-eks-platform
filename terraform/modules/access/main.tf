@@ -46,11 +46,16 @@ locals {
 # 요청 규칙이 있어도 plan 변경 0인지는 3.5 리허설에서 확인한다(사이트 65 #s6p-t2rev).
 # egress도 인라인으로 두지 않고 아래 개별 규칙으로만 둔다(인라인과 개별 규칙을 섞지 않는다).
 resource "aws_security_group" "bastion" {
-  name        = "${var.name_prefix}-access-bastion-sg"
+  name_prefix = "${var.name_prefix}-access-bastion-"
   description = "ops access bastion. Ingress rules are added only by the grant function"
   vpc_id      = var.vpc_id
 
   tags = { Name = "${var.name_prefix}-access-bastion-sg" }
+
+  # RDS SG의 고정 규칙이 이 SG를 참조한다. 바꿔야 할 때(설명·VPC) 새 SG를 먼저 만들고 참조를 옮긴 뒤 옛 SG를 지운다.
+  lifecycle {
+    create_before_destroy = true
+  }
 }
 
 # 타이머의 EC2 API 호출(공인 끝점). DNS·NTP·메타데이터는 SG가 거르지 않는다.
@@ -79,7 +84,10 @@ resource "aws_scheduler_schedule_group" "access" {
   name = var.schedule_group_name
 }
 
-# 예약이 재시도까지 실패하면 여기로 온다. 메시지가 생기면 알람.
+# 예약이 재시도까지 실패하면 여기로 온다. 새 메시지가 들어올 때마다 알람(쌓인 수가 아니라 들어온 수로 본다:
+# 읽는 쪽이 없을 때 알람이 ALARM에 머물러 뒤의 진짜 실패를 가리지 않게).
+# 규칙이 이미 지워진 뒤(부여 되돌리기, 타이머가 먼저 지움)의 예약도 NotFound로 실패해 여기 온다. 무해하며,
+# ops-sweep(6-2c)이 큐를 비우며 NotFound와 진짜 실패를 가른다.
 resource "aws_sqs_queue" "revoke_dlq" {
   name                      = "${var.name_prefix}-access-revoke-dlq"
   message_retention_seconds = 1209600 # 14일(최대)
@@ -88,11 +96,11 @@ resource "aws_sqs_queue" "revoke_dlq" {
 
 resource "aws_cloudwatch_metric_alarm" "revoke_failed" {
   alarm_name          = "${var.name_prefix}-access-revoke-failed"
-  alarm_description   = "ops access: a revoke schedule failed after retries. The rule may still be open until the bastion timer or ops-sweep removes it"
+  alarm_description   = "ops access: a revoke schedule failed and went to the DLQ. NotFound means the rule was already gone (harmless). ops-sweep drains and classifies the queue"
   namespace           = "AWS/SQS"
-  metric_name         = "ApproximateNumberOfMessagesVisible"
+  metric_name         = "NumberOfMessagesSent"
   dimensions          = { QueueName = aws_sqs_queue.revoke_dlq.name }
-  statistic           = "Maximum"
+  statistic           = "Sum"
   period              = 300
   evaluation_periods  = 1
   threshold           = 0

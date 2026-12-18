@@ -39,6 +39,15 @@ mock_provider "aws" {
   }
 }
 
+# 예약 역할 ARN만 따로 둔다: PassRole이 이 역할 하나만 가리키는지 시험에서 구별하려고.
+# (run 안에 두면 앞 run에서 만든 상태가 이어져 적용되지 않는다.)
+override_resource {
+  target = aws_iam_role.schedule
+  values = {
+    arn = "arn:aws:iam::123456789012:role/urlshortener-access-revoke-schedule"
+  }
+}
+
 variables {
   name_prefix           = "urlshortener"
   aws_region            = "ap-northeast-2"
@@ -70,14 +79,19 @@ run "bastion_is_off_by_default_and_function_is_wired" {
     condition = aws_lambda_function.grant.environment[0].variables == tomap({
       ACCESS_SG_ID             = "sg-0bastion0000000000"
       ACCESS_SCHEDULE_GROUP    = "ops-access"
-      ACCESS_SCHEDULE_ROLE_ARN = "arn:aws:iam::123456789012:role/mock-role"
+      ACCESS_SCHEDULE_ROLE_ARN = "arn:aws:iam::123456789012:role/urlshortener-access-revoke-schedule"
       ACCESS_SCHEDULE_DLQ_ARN  = "arn:aws:sqs:ap-northeast-2:123456789012:urlshortener-access-revoke-dlq"
     })
     error_message = "부여 함수 환경 변수 네 개가 bastion SG·예약 그룹·예약 역할·실패 큐를 가리켜야 합니다."
   }
   assert {
-    condition     = aws_cloudwatch_metric_alarm.revoke_failed.dimensions["QueueName"] == "urlshortener-access-revoke-dlq" && aws_cloudwatch_metric_alarm.revoke_failed.threshold == 0
-    error_message = "회수 실패 알람은 실패 큐에 메시지가 하나라도 있으면 울려야 합니다."
+    condition = (
+      aws_cloudwatch_metric_alarm.revoke_failed.dimensions["QueueName"] == "urlshortener-access-revoke-dlq" &&
+      aws_cloudwatch_metric_alarm.revoke_failed.metric_name == "NumberOfMessagesSent" &&
+      aws_cloudwatch_metric_alarm.revoke_failed.statistic == "Sum" &&
+      aws_cloudwatch_metric_alarm.revoke_failed.threshold == 0
+    )
+    error_message = "회수 실패 알람은 실패 큐에 새 메시지가 들어올 때마다 울려야 합니다(쌓인 수로 보면 ALARM에 머물러 뒤의 실패를 가림)."
   }
 }
 
@@ -138,6 +152,124 @@ run "grant_policy_limits_rules_to_bastion_sg" {
       s.Effect == "Allow" && s.Action == "iam:PassRole" && s.Condition.StringEquals["iam:PassedToService"] == "scheduler.amazonaws.com"
     ])
     error_message = "예약 역할 넘기기는 Scheduler에게만이어야 합니다."
+  }
+}
+
+# 세 역할 정책을 문장 전체로 비교한다. 금지 목록만 보면 PassRole·CreateSchedule·GetParameter 자원이
+# 넓어지는 것("*")이나 새 허용이 더해지는 것을 놓친다(6-2b 검토 반영).
+run "role_policies_match_exactly" {
+  assert {
+    condition = jsondecode(aws_iam_role_policy.grant.policy).Statement == [
+      {
+        Sid      = "WriteOwnLogs"
+        Effect   = "Allow"
+        Action   = ["logs:CreateLogStream", "logs:PutLogEvents"]
+        Resource = "arn:aws:logs:ap-northeast-2:123456789012:log-group:/aws/lambda/urlshortener-access-grant:*"
+      },
+      {
+        Sid      = "ReadRegisteredIp"
+        Effect   = "Allow"
+        Action   = "ssm:GetParameter"
+        Resource = "arn:aws:ssm:ap-northeast-2:123456789012:parameter/ops/access/ip/*"
+      },
+      {
+        Sid       = "ClaimRequestOnce"
+        Effect    = "Allow"
+        Action    = "ssm:PutParameter"
+        Resource  = "arn:aws:ssm:ap-northeast-2:123456789012:parameter/ops/access/used/*"
+        Condition = { StringEquals = { "ssm:Overwrite" = "false" } }
+      },
+      {
+        Sid      = "AddRuleToBastionSgOnly"
+        Effect   = "Allow"
+        Action   = "ec2:AuthorizeSecurityGroupIngress"
+        Resource = "arn:aws:ec2:ap-northeast-2:123456789012:security-group/sg-0bastion0000000000"
+      },
+      {
+        Sid      = "NewRuleMustCarryAccessTags"
+        Effect   = "Allow"
+        Action   = ["ec2:AuthorizeSecurityGroupIngress", "ec2:CreateTags"]
+        Resource = "arn:aws:ec2:ap-northeast-2:123456789012:security-group-rule/*"
+        Condition = {
+          StringEquals                = { "aws:RequestTag/ops:managed" = "access" }
+          "ForAllValues:StringEquals" = { "aws:TagKeys" = ["ops:created", "ops:expires", "ops:managed", "ops:rid", "ops:run"] }
+          Null                        = { "aws:TagKeys" = "false" }
+        }
+      },
+      {
+        Sid      = "UndoRuleInBastionSg"
+        Effect   = "Allow"
+        Action   = "ec2:RevokeSecurityGroupIngress"
+        Resource = "arn:aws:ec2:ap-northeast-2:123456789012:security-group/sg-0bastion0000000000"
+      },
+      {
+        Sid      = "DescribeRules"
+        Effect   = "Allow"
+        Action   = "ec2:DescribeSecurityGroupRules"
+        Resource = "*"
+      },
+      {
+        Sid      = "CreateRevokeScheduleInGroup"
+        Effect   = "Allow"
+        Action   = "scheduler:CreateSchedule"
+        Resource = "arn:aws:scheduler:ap-northeast-2:123456789012:schedule/ops-access/ops-access-*"
+      },
+      {
+        Sid       = "PassScheduleRoleToSchedulerOnly"
+        Effect    = "Allow"
+        Action    = "iam:PassRole"
+        Resource  = "arn:aws:iam::123456789012:role/urlshortener-access-revoke-schedule"
+        Condition = { StringEquals = { "iam:PassedToService" = "scheduler.amazonaws.com" } }
+      },
+      {
+        Sid      = "NoRuleEditsAfterCreate"
+        Effect   = "Deny"
+        Action   = ["ec2:ModifySecurityGroupRules", "ec2:UpdateSecurityGroupRuleDescriptionsIngress", "ec2:UpdateSecurityGroupRuleDescriptionsEgress", "ec2:DeleteTags"]
+        Resource = "*"
+      },
+      {
+        Sid       = "NoTagsOutsideRuleCreate"
+        Effect    = "Deny"
+        Action    = "ec2:CreateTags"
+        Resource  = "*"
+        Condition = { StringNotEquals = { "ec2:CreateAction" = "AuthorizeSecurityGroupIngress" } }
+      },
+    ]
+    error_message = "부여 함수 역할 정책이 정해 둔 문장과 다릅니다. 권한을 바꿨다면 경계 검토를 거친 뒤 이 시험도 고칩니다."
+  }
+  assert {
+    condition = jsondecode(aws_iam_role_policy.schedule.policy).Statement == concat([
+      {
+        Sid      = "RevokeRuleInBastionSg"
+        Effect   = "Allow"
+        Action   = "ec2:RevokeSecurityGroupIngress"
+        Resource = "arn:aws:ec2:ap-northeast-2:123456789012:security-group/sg-0bastion0000000000"
+      },
+      {
+        Sid      = "SendFailedRevokeToDlq"
+        Effect   = "Allow"
+        Action   = "sqs:SendMessage"
+        Resource = "arn:aws:sqs:ap-northeast-2:123456789012:urlshortener-access-revoke-dlq"
+      },
+    ], slice(jsondecode(aws_iam_role_policy.grant.policy).Statement, 9, 11))
+    error_message = "예약 역할 정책은 bastion SG 규칙 삭제, 실패 큐 보내기, 공통 거부뿐이어야 합니다."
+  }
+  assert {
+    condition = jsondecode(aws_iam_role_policy.bastion.policy).Statement == concat([
+      {
+        Sid      = "DescribeRules"
+        Effect   = "Allow"
+        Action   = "ec2:DescribeSecurityGroupRules"
+        Resource = "*"
+      },
+      {
+        Sid      = "RevokeRuleInOwnSg"
+        Effect   = "Allow"
+        Action   = "ec2:RevokeSecurityGroupIngress"
+        Resource = "arn:aws:ec2:ap-northeast-2:123456789012:security-group/sg-0bastion0000000000"
+      },
+    ], slice(jsondecode(aws_iam_role_policy.grant.policy).Statement, 9, 11))
+    error_message = "bastion 역할 정책은 규칙 조회, 자기 SG 규칙 삭제, 공통 거부뿐이어야 합니다."
   }
 }
 
@@ -236,6 +368,32 @@ run "bastion_on_is_locked_down" {
       strcontains(aws_instance.bastion[0].user_data, "{\"core_sources\":[],\"group_id\":\"sg-0bastion0000000000\",\"region\":\"ap-northeast-2\"}")
     )
     error_message = "sshd는 RDS 5432 터널만 허용하고, 타이머 설정은 bastion SG를 가리켜야 합니다."
+  }
+  assert {
+    condition = alltrue([for line in [
+      "PermitRootLogin no",
+      "PasswordAuthentication no",
+      "KbdInteractiveAuthentication no",
+      "AuthorizedKeysFile /etc/ssh/authorized_keys/%u",
+      "PermitTTY no",
+      "AllowTcpForwarding local",
+      "AllowStreamLocalForwarding no",
+      "AllowAgentForwarding no",
+      "X11Forwarding no",
+      "PermitTunnel no",
+      "GatewayPorts no",
+    ] : strcontains(aws_instance.bastion[0].user_data, "\n      ${line}\n")])
+    error_message = "sshd 잠금 설정 줄(비밀번호·TTY·전달 제한·키 파일 위치)이 모두 있어야 합니다."
+  }
+  assert {
+    condition = (
+      strcontains(aws_instance.bastion[0].user_data, "OnFailure=ops-access-failsafe.service") &&
+      strcontains(aws_instance.bastion[0].user_data, "SuccessExitStatus=3") &&
+      strcontains(aws_instance.bastion[0].user_data, "usermod --lock --expiredate 1 \"$u\"") &&
+      strcontains(aws_instance.bastion[0].user_data, "rpm -e ec2-instance-connect") &&
+      strcontains(aws_instance.bastion[0].user_data, "[systemctl, mask, --now, amazon-ssm-agent]")
+    )
+    error_message = "타이머가 비정상으로 끝나면 모든 요청 계정을 잠그는 비상 유닛이 있어야 하고, EC2 Instance Connect·SSM 에이전트 입구는 막아야 합니다."
   }
   assert {
     # 설정 파일(write_files)이 타이머 켜기(runcmd 마지막)보다 앞에 있어야 한다.
