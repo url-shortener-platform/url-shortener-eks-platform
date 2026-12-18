@@ -14,6 +14,7 @@ Slack 요청 하나로 요청자의 공인 IP에서 bastion SSH(tcp 22)를 정�
 1. 입력 검사: 요청 번호 `op-xxxxxxxx`, 별칭, 10~240분, `not_after`(지금 ≤ not_after ≤ 지금+60분), IP 버전, 확인 코드, 게이트 run 번호.
 2. SSM SecureString `/ops/access/ip/<별칭>`에서 `{"cidr", "salt", "key"}`와 버전을 읽는다. 버전이 승인 때와 다르면 거절한다(승인 뒤 IP·공개키를 다시 등록함).
    `key`는 요청자의 ed25519 공개키 한 줄이다(옵션 없음, 주석은 버림). ops-exec가 신원 대응표에서 옮겨 IP와 함께 등록한다(6-2c).
+   등록 값이 SecureString이 아니면(평문 IP) 거절한다. ops-exec 등록 역할의 PutParameter는 형식을 IAM으로 묶지 못하기 때문이다.
 3. 확인 코드 = 정규화 JSON `{rid, alias, minutes, not_after, ip_hash, ip_version, key_fp}`의 sha256 앞 12자리, `ip_hash` = sha256(salt + CIDR),
    `key_fp` = OpenSSH 지문(`SHA256:…`, 승인 카드에 보인다). salt는 IP와 함께 비밀로 둔다. IPv4는 2^32개뿐이라 salt가 없으면 공개 run 이름의 코드로 IP가 역산된다.
 4. SSM `/ops/access/used/<요청 번호>`를 덮어쓰기 금지로 만든다. 이미 있으면 거절한다(다시 실행 0회).
@@ -45,7 +46,7 @@ IAM은 SG까지만 묶고 포트·CIDR은 묶지 못한다(EC2 서비스 권한 
 | 예약 역할 | 이 계정의 `ops-access` 그룹 예약만 맡음(`aws:SourceArn`·`aws:SourceAccount`). bastion SG 규칙 삭제, 실패 큐 보내기 |
 | bastion 역할 | 규칙 조회, bastion SG 규칙 삭제, 요청 번호별 공개키 읽기(`/ops/access/key/*`). IP 등록 값은 못 읽는다 |
 | access-apply 호출 역할 | main의 `access-apply.yml`이 `access-apply` 환경 승인 뒤에만 맡음. 부여 함수 호출 하나 |
-| ops-exec 역할 둘(6-2c) | 비공개 ops-exec main의 workflow 하나씩에만 묶는다(환경 없음). `access`(`ops-access.yml`): IP·공개키 등록(`/ops/access/ip/*` 쓰기), 규칙 조회. `sweep`(`ops-sweep.yml`): 규칙 조회, bastion SG 규칙 삭제(승인 기록 대조, fail-closed), 실패 큐 비우기, `/ops/access/used`·`/ops/access/key` 목록·삭제. 둘 다 규칙 추가·예약·IP 읽기 없음 |
+| ops-exec 역할 둘(6-2c) | 비공개 ops-exec main의 workflow 하나씩에만 묶는다(환경 없음). `access`(`ops-access.yml`): IP·공개키 등록(`/ops/access/ip/*` 쓰기), 규칙 조회. `sweep`(`ops-sweep.yml`): 규칙 조회, bastion SG 규칙 삭제(승인 기록 대조, fail-closed), 실패 큐 비우기, `/ops/access/used`·`/ops/access/key` 목록·삭제. 둘 다 규칙 추가·예약·등록 값 읽기 없음. 단 규칙 조회로 부여 규칙의 CIDR(요청자 IP)은 보이므로(자원 단위 권한 없음), ops-exec 코드는 규칙 id·태그만 쓰고 CIDR을 기록·출력하지 않는다. 두 workflow에는 `workflow_call`을 두지 않는다(다른 workflow가 같은 `job_workflow_ref`로 역할을 얻지 못하게) |
 | 실패 큐·알람 | 예약이 재시도까지 실패하면 SQS로 간다. 새 메시지가 들어올 때마다 CloudWatch 알람이 울린다(`NumberOfMessagesSent`, 1분 지표를 15분 창으로). 규칙이 이미 지워진 뒤의 예약(부여 되돌리기, 타이머가 먼저 지움)도 NotFound로 여기 오며 무해하다. 알림 대상은 비어 있고 6-2c ops-sweep이 큐를 비우며 가른다 |
 
 세 역할(부여 함수·예약·bastion)은 모두 `ec2:ModifySecurityGroupRules`·설명 바꾸기·태그 지우기와 생성 때 밖의 `ec2:CreateTags`를 거부한다. 계정 전체는 SCP가 없어 막지 못하므로, 다른 주체가 바꾼 규칙은 타이머·ops-sweep이 내용으로 걸러낸다.
@@ -56,8 +57,8 @@ IAM은 SG까지만 묶고 포트·CIDR은 묶지 못한다(EC2 서비스 권한 
 
 타이머는 잠금·규칙 삭제 뒤에, 살아 있는 규칙이 있는데 계정이 없는 요청 번호마다:
 1. `/ops/access/key/<rid>`를 읽어 요청 번호·만료(규칙 태그 `ops:expires`)·키 형식을 대조한다. 하나라도 다르면 만들지 않는다.
-2. 키 파일 `/etc/ssh/authorized_keys/<rid>`(root 0644, `restrict,port-forwarding ssh-ed25519 …`)를 먼저 쓰고, `useradd`(그룹 `ops-access`, 셸 `/usr/sbin/nologin`, 홈 없음, 계정 만료일 = 규칙 만료 다음 날 UTC)를 한다. useradd가 실패하면 키 파일을 지운다.
-3. 한 회차에 3개까지, 시작 뒤 30초 안에서만 만든다(나머지는 다음 회차). 이번 회차 조회가 실패했거나 계정 목록을 못 읽었으면 만들지 않는다.
+2. 키 파일 `/etc/ssh/authorized_keys/<rid>`(root 0644, `restrict,port-forwarding,expiry-time="<규칙 만료>" ssh-ed25519 …`)를 먼저 쓰고, `useradd`(10초 제한, 그룹 `ops-access`, 셸 `/usr/sbin/nologin`, 홈 없음, 계정 만료일 = 규칙 만료 다음 날 UTC)를 한다. useradd가 실패하면 키 파일을 지운다. `expiry-time`은 시스템 시간대 기준이라 cloud-init이 bastion을 UTC로 둔다. 타이머가 멈춰도 sshd가 만료 뒤 키를 받지 않는다.
+3. 한 회차에 3개까지, 시작 뒤 20초 안에서만 새로 시작한다(계정 하나 최악 26초: 키 조회 연결 3초·읽기 5초 × 2회 + useradd 10초 → 50초 시간 제한 안). 만료까지 2분 미만이면 만들지 않는다. 이번 회차 조회가 실패했거나 계정 목록을 못 읽었으면 만들지 않는다.
 
 잠글 때는 키 파일부터 지운다. 잠긴 계정은 규칙이 다시 보여도 열지 않는다(다시 요청). 비상 유닛도 `op-*` 키 파일을 모두 지운다. 계정을 못 만들면 들어갈 수 없을 뿐이다(fail-closed, 종료 코드 3).
 

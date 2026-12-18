@@ -29,13 +29,17 @@ import access_rules as ar  # noqa: E402
 STALE_AFTER = dt.timedelta(minutes=5)
 HANDLED_ERRORS = 3
 REVOKE_BUDGET = 30.0  # 초. systemd TimeoutStartSec=50 안에서 조회(최악 약 31초)와 겹쳐도 끝나게
-MAX_CREATES = 3  # 한 회차에 만드는 계정 수(키 조회 호출이 시간 제한을 넘지 않게). 나머지는 다음 회차
+MAX_CREATES = 3  # 한 회차에 만드는 계정 수. 나머지는 다음 회차
+# 계정 하나 만드는 최악 비용: 키 조회(연결 3초·읽기 5초 × 2회 = 16초) + useradd(timeout 10초) = 26초.
+# 시작 뒤 20초가 지났으면 새로 만들지 않는다(20 + 26 = 46 < TimeoutStartSec 50). 넘으면 비상 유닛이 살아 있는 계정까지 잠근다.
+CREATE_START_LIMIT = 20.0
+MIN_LEFT_TO_CREATE = dt.timedelta(minutes=2)  # 만료가 이보다 가까우면 만들지 않는다(만든 직후 잠김)
 KEYS_DIR = "/etc/ssh/authorized_keys"
 
 
 def run_once(aws: Any, local: Any, group_id: str, now: dt.datetime, state_path: str,
              core_sources: Sequence[str] = (), clock: Callable[[], float] = time.monotonic,
-             revoke_budget: float = REVOKE_BUDGET) -> Dict[str, Any]:
+             revoke_budget: float = REVOKE_BUDGET, create_limit: float = CREATE_START_LIMIT) -> Dict[str, Any]:
     """조회·판정 → 계정 잠금·세션 끊기 → 규칙 삭제 순서. 잠금을 먼저 해서, 규칙 삭제가 느려 시간 제한(systemd)에
     걸려도 만료 계정의 세션은 이미 끊겨 있게 한다(규칙 삭제는 1회 예약·ops-sweep도 한다).
     규칙 삭제는 시작부터 revoke_budget초까지만 하고 남은 것은 다음 회차로 미룬다(시간 제한으로 실패해 비상 잠금이
@@ -79,7 +83,7 @@ def run_once(aws: Any, local: Any, group_id: str, now: dt.datetime, state_path: 
         except Exception as e:  # noqa: BLE001
             report["revoke_errors"].append({"rule_id": rule_id, "reasons": reasons, "error": _err(e)})
     if "lookup_error" not in report and accounts_ok:
-        _create_accounts(aws, local, live, set(accounts), report, lambda: clock() - started > revoke_budget)
+        _create_accounts(aws, local, live, set(accounts), report, lambda: clock() - started > create_limit, now)
     return report
 
 
@@ -99,9 +103,10 @@ def key_problem(body: Any, rid: str, expires: str) -> Optional[str]:
 
 
 def _create_accounts(aws: Any, local: Any, live: Dict[str, str], existing: Any, report: Dict[str, Any],
-                     over_budget: Callable[[], bool]) -> None:
+                     over_budget: Callable[[], bool], now: dt.datetime) -> None:
     report["created"], report["create_errors"] = [], []
-    todo = [rid for rid in sorted(live) if rid not in existing]
+    todo = [rid for rid in sorted(live) if rid not in existing
+            and (ar.parse_utc(live[rid]) or now) - now >= MIN_LEFT_TO_CREATE]
     for n, rid in enumerate(todo):
         if n >= MAX_CREATES or over_budget():
             report["create_deferred"] = todo[n:]
@@ -158,9 +163,9 @@ class AwsCli:
     def __init__(self, region: str, run: Runner = _run):
         self.region, self.run = region, run
 
-    def _call(self, args: List[str]) -> str:
-        # 호출 하나의 시간을 묶는다(연결 5초·읽기 10초, 재시도 횟수는 systemd 유닛의 AWS_MAX_ATTEMPTS=2).
-        p = self.run(["aws", "--no-cli-pager", "--cli-connect-timeout", "5", "--cli-read-timeout", "10",
+    def _call(self, args: List[str], connect: int = 5, read: int = 10) -> str:
+        # 호출 하나의 시간을 묶는다(기본 연결 5초·읽기 10초, 재시도 횟수는 systemd 유닛의 AWS_MAX_ATTEMPTS=2).
+        p = self.run(["aws", "--no-cli-pager", "--cli-connect-timeout", str(connect), "--cli-read-timeout", str(read),
                       "--region", self.region, "--output", "json"] + args)
         if p.returncode != 0:
             raise RuntimeError(f"aws {' '.join(args[:2])} 실패({p.returncode}): {ar.mask_ips(p.stderr.strip())[:200]}")
@@ -176,7 +181,7 @@ class AwsCli:
     def get_key(self, rid: str) -> str:
         if not ar.RID_RE.match(rid):
             raise ValueError("요청 번호 형식이 아님")
-        out = json.loads(self._call(["ssm", "get-parameter", "--name", ar.KEY_PARAM_PREFIX + rid]))
+        out = json.loads(self._call(["ssm", "get-parameter", "--name", ar.KEY_PARAM_PREFIX + rid], connect=3, read=5))
         value = (out.get("Parameter") or {}).get("Value")
         if not isinstance(value, str):
             raise RuntimeError("키 기록 형식이 아님")
@@ -204,12 +209,14 @@ class LocalAccounts:
             raise ValueError("계정 이름·공개키·만료 형식이 아님")
         path = os.path.join(self.keys_dir, name)
         tmp = path + ".tmp"
+        # expiry-time: sshd가 이 시각 뒤에는 키를 받지 않는다(타이머가 멈췄을 때의 뒷받침). 시스템 시간대 기준이라
+        # cloud-init이 bastion 시간대를 UTC로 둔다(OpenSSH 8.7, Z 접미사는 쓰지 않음).
         with open(tmp, "w", encoding="ascii") as f:
-            f.write(f"restrict,port-forwarding {key}\n")
+            f.write(f'restrict,port-forwarding,expiry-time="{exp.strftime("%Y%m%d%H%M%S")}" {key}\n')
         os.chmod(tmp, 0o644)
         os.replace(tmp, path)
         day = (exp + dt.timedelta(days=1)).date().isoformat()
-        p = self.run(["useradd", "--no-create-home", "--no-user-group", "--gid", ar.ACCOUNT_GROUP, "--shell", "/usr/sbin/nologin",
+        p = self.run(["timeout", "10", "useradd", "--no-create-home", "--no-user-group", "--gid", ar.ACCOUNT_GROUP, "--shell", "/usr/sbin/nologin",
                       "--expiredate", day, "--comment", "ops access", name])
         if p.returncode != 0:
             try:

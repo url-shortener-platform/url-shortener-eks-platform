@@ -218,10 +218,18 @@ class RunOnceTest(unittest.TestCase):
         local = FakeLocal([])
         rep = bt.run_once(aws, local, "sg-b", NOW, self.state)
         self.assertEqual(([c[0] for c in local.created], rep["create_deferred"]), (rids[:3], rids[3:]))
-        ticks = iter([0.0, 1.0, 31.0])
+        ticks = iter([0.0, 1.0, 21.0])
         local = FakeLocal([])
-        rep = bt.run_once(aws, local, "sg-b", NOW, self.state, clock=lambda: next(ticks), revoke_budget=30.0)
+        rep = bt.run_once(aws, local, "sg-b", NOW, self.state, clock=lambda: next(ticks), create_limit=20.0)
         self.assertEqual(([c[0] for c in local.created], rep["create_deferred"]), (rids[:1], rids[1:]))
+
+    def test_no_account_for_grant_about_to_expire(self):
+        aws = FakeAws([rule("sgr-a", rid="op-aaaabbbb", minutes_left=1), rule("sgr-b", rid="op-ccccdddd", minutes_left=3)])
+        aws.keys = {"op-aaaabbbb": key_rec("op-aaaabbbb", "2026-12-18T06:01:00Z"),
+                    "op-ccccdddd": key_rec("op-ccccdddd", "2026-12-18T06:03:00Z")}
+        local = FakeLocal([])
+        bt.run_once(aws, local, "sg-b", NOW, self.state)
+        self.assertEqual([c[0] for c in local.created], ["op-ccccdddd"])
 
     def test_load_config(self):
         path = os.path.join(self.tmp.name, "config.json")
@@ -369,14 +377,15 @@ class CliAdapterTest(unittest.TestCase):
 
             def run(cmd):
                 calls.append(cmd)
-                return done(rc.get(cmd[0], 0), err="useradd: user exists")
+                prog = cmd[2] if cmd[0] == "timeout" else cmd[0]
+                return done(rc.get(prog, 0), err="useradd: user exists")
             local = bt.LocalAccounts(run, shadow=os.path.join(d, "shadow"), keys_dir=d)
             local.create("op-0123abcd", KEY, "2026-12-18T23:30:00Z")
             path = os.path.join(d, "op-0123abcd")
             with open(path) as f:
-                self.assertEqual(f.read(), "restrict,port-forwarding " + KEY + "\n")
+                self.assertEqual(f.read(), 'restrict,port-forwarding,expiry-time="20261218233000" ' + KEY + "\n")
             self.assertEqual(oct(os.stat(path).st_mode & 0o777), "0o644")
-            self.assertEqual(calls, [["useradd", "--no-create-home", "--no-user-group", "--gid", "ops-access", "--shell",
+            self.assertEqual(calls, [["timeout", "10", "useradd", "--no-create-home", "--no-user-group", "--gid", "ops-access", "--shell",
                                       "/usr/sbin/nologin", "--expiredate", "2026-12-19", "--comment", "ops access", "op-0123abcd"]])
             rc["useradd"] = 9
             with self.assertRaises(RuntimeError):
@@ -405,6 +414,7 @@ class CliAdapterTest(unittest.TestCase):
             calls.append(cmd)
             return done(out=json.dumps({"Parameter": {"Name": "/ops/access/key/op-0123abcd", "Value": "{}"}}))
         self.assertEqual(bt.AwsCli("r", run).get_key("op-0123abcd"), "{}")
+        self.assertEqual(calls[0][2:6], ["--cli-connect-timeout", "3", "--cli-read-timeout", "5"])
         self.assertEqual(calls[0][10:], ["ssm", "get-parameter", "--name", "/ops/access/key/op-0123abcd"])
         with self.assertRaises(ValueError):
             bt.AwsCli("r", run).get_key("../ip/jh-home")

@@ -33,6 +33,10 @@ CONFIG_ENV = {"group_id": "ACCESS_SG_ID", "schedule_group": "ACCESS_SCHEDULE_GRO
               "dlq_arn": "ACCESS_SCHEDULE_DLQ_ARN"}
 
 
+class NotSecureString(Exception):
+    """등록 값이 SecureString이 아니다(평문 IP). ops-exec 등록 역할의 PutParameter는 형식을 IAM으로 묶지 못한다."""
+
+
 class Refused(Exception):
     def __init__(self, check: str, reason: str):
         super().__init__(reason)
@@ -96,6 +100,8 @@ def read_ip(aws: Any, ev: Dict[str, Any]) -> Tuple[str, str]:
         got = aws.get_ip(ev["alias"])
     except LookupError:
         raise Refused("ip", "등록된 IP가 없음")
+    except NotSecureString:
+        raise Refused("ip", "등록 값이 SecureString이 아님")
     except Exception as e:  # noqa: BLE001 - 호출자에게는 오류 코드만 낸다
         _log("get_ip", e)
         raise Refused("ip", "IP 조회 실패: " + _short(e))
@@ -268,6 +274,8 @@ class Boto3Aws:
             if _code(e) == "ParameterNotFound":
                 raise LookupError(alias)
             raise
+        if p.get("Type") != "SecureString":
+            raise NotSecureString(alias)
         return p["Value"], int(p["Version"])
 
     def claim(self, rid: str, body: str) -> bool:

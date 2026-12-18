@@ -17,14 +17,14 @@ import json
 import re
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-RID_RE = re.compile(r"^op-[0-9a-f]{8}$")
-ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
-CODE_RE = re.compile(r"^[0-9a-f]{12}$")
-RUN_RE = re.compile(r"^[1-9][0-9]{0,19}$")
-SALT_RE = re.compile(r"^[0-9a-f]{32,128}$")
-TIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+RID_RE = re.compile(r"^op-[0-9a-f]{8}\Z")
+ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}\Z")
+CODE_RE = re.compile(r"^[0-9a-f]{12}\Z")
+RUN_RE = re.compile(r"^[1-9][0-9]{0,19}\Z")
+SALT_RE = re.compile(r"^[0-9a-f]{32,128}\Z")
+TIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
 # ed25519 공개키 한 줄(base64 68자 = 51바이트). 뒤의 주석은 받되 버린다. 옵션·다른 종류·여러 줄은 받지 않는다.
-KEY_RE = re.compile(r"^ssh-ed25519 ([A-Za-z0-9+/]{68})(?: [ -~]{0,200})?$")
+KEY_RE = re.compile(r"^ssh-ed25519 ([A-Za-z0-9+/]{68})(?: [ -~]{0,200})?\Z")
 KEY_BLOB_HEAD = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20"
 IPV4_TOKEN_RE = re.compile(r"\d{1,3}(?:\.\d{1,3}){3}(?:/\d{1,2})?")
 

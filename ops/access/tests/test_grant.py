@@ -378,7 +378,7 @@ class Boto3AwsTest(unittest.TestCase):
     def test_call_shapes(self):
         ec2 = FakeClient({"authorize_security_group_ingress": {"SecurityGroupRules": [{"SecurityGroupRuleId": "sgr-9"}]},
                           "describe_security_group_rules": {"SecurityGroupRules": [{"SecurityGroupRuleId": "sgr-9", "GroupId": "sg-b"}]}})
-        ssm = FakeClient({"get_parameter": {"Parameter": {"Value": "{}", "Version": 7}}})
+        ssm = FakeClient({"get_parameter": {"Parameter": {"Value": "{}", "Version": 7, "Type": "SecureString"}}})
         sch = FakeClient()
         aws = g.Boto3Aws(ec2, ssm, sch)
         self.assertEqual(aws.get_ip(ALIAS), ("{}", 7))
@@ -426,6 +426,19 @@ class Boto3AwsTest(unittest.TestCase):
         aws.delete_schedule("ops-access", "x")
         with self.assertRaises(FakeError):
             aws.authorize("sg-b", IP, "d", {})
+
+    def test_plain_string_registration_is_refused(self):
+        for typ in ["String", "StringList", None]:
+            ssm = FakeClient({"get_parameter": {"Parameter": {"Value": reg(), "Version": 3, "Type": typ}}})
+            aws = g.Boto3Aws(FakeClient(), ssm, FakeClient())
+            with self.assertRaises(g.NotSecureString):
+                aws.get_ip(ALIAS)
+
+            class PlainAws(FakeAws):
+                def get_ip(self, alias):
+                    raise g.NotSecureString(alias)
+            res = grant_(event(), PlainAws(), NOW, CFG)
+            self.assertEqual((res["outcome"], res["check"]), ("refused", "ip"), typ)
 
     def test_authorize_must_return_one_rule(self):
         for rules in [[], [{"SecurityGroupRuleId": "a"}, {"SecurityGroupRuleId": "b"}], [{}]]:

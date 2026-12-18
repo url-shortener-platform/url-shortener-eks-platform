@@ -3,7 +3,10 @@
 # - access(ops-access.yml): IP·공개키 등록(승인 전 자동, 확인 코드에 버전·해시·지문이 들어가 승인 뒤 바뀌면 부여 거절),
 #   부여 결과 확인(규칙 조회).
 # - sweep(ops-sweep.yml): 승인 기록 대조로 근거 없는 규칙 회수(fail-closed), 회수 실패 큐 비우기, 오래된 표지·키 정리.
-# 둘 다 규칙 추가·예약 만들기·IP 읽기는 못 한다. 핵심 인프라를 끄면 역할도 없어진다(그동안 ops-exec는 AWS를 건너뛴다).
+# 둘 다 규칙 추가·예약 만들기·등록 값(SSM) 읽기는 못 한다. 단, 규칙 조회(DescribeSecurityGroupRules, 자원 단위 권한 없음)로
+# 부여 규칙의 CIDR(요청자 IP)은 보인다. 그래서 ops-exec 코드는 규칙 id·태그만 쓰고 CIDR을 기록·출력하지 않는다.
+# 이 두 workflow에는 workflow_call을 두지 않는다: 다른 workflow가 같은 job_workflow_ref로 이 역할을 얻지 못하게.
+# 핵심 인프라를 끄면 역할도 없어진다(그동안 ops-exec는 AWS를 건너뛴다).
 locals {
   ops_exec_workflows = {
     access = var.ops_exec_access_workflow
@@ -84,7 +87,7 @@ resource "aws_iam_role_policy" "ops_exec_sweep" {
         Resource = aws_sqs_queue.revoke_dlq.arn
       },
       {
-        # 경로 바로 아래만 읽는다. IP 등록 경로(/ops/access/ip)는 없다.
+        # 경로 바로 아래만 읽는다(ssm:Recursive=false). IP 등록 경로(/ops/access/ip)는 없다.
         Sid    = "ListMarkersAndKeys"
         Effect = "Allow"
         Action = "ssm:GetParametersByPath"
@@ -92,6 +95,7 @@ resource "aws_iam_role_policy" "ops_exec_sweep" {
           "${local.param_arn}/ops/access/used",
           "${local.param_arn}/ops/access/key",
         ]
+        Condition = { StringEquals = { "ssm:Recursive" = "false" } }
       },
       {
         Sid    = "DeleteOldMarkersAndKeys"

@@ -39,6 +39,14 @@ class CidrTest(unittest.TestCase):
 KEY = "ssh-ed25519 " + base64.b64encode(ar.KEY_BLOB_HEAD + bytes(range(32))).decode()
 
 
+class TrailingNewlineTest(unittest.TestCase):
+    def test_formats_reject_trailing_newline(self):
+        for rx, good in [(ar.RID_RE, "op-0123abcd"), (ar.ALIAS_RE, "jh-home"), (ar.CODE_RE, "0123456789ab"),
+                         (ar.RUN_RE, "987"), (ar.SALT_RE, "a" * 32), (ar.TIME_RE, "2026-12-18T06:00:00Z")]:
+            self.assertTrue(rx.match(good))
+            self.assertIsNone(rx.match(good + "\n"), rx.pattern)
+
+
 class KeyTest(unittest.TestCase):
     def test_accepts_one_ed25519_line_and_drops_comment(self):
         self.assertEqual(ar.ssh_key(KEY), KEY)
@@ -50,7 +58,7 @@ class KeyTest(unittest.TestCase):
         wrong_type = base64.b64encode(b"\x00\x00\x00\x0bssh-ed25518" + ar.KEY_BLOB_HEAD[15:] + bytes(32)).decode()
         for bad in [None, 5, "", "ssh-rsa " + body, 'command="sh" ' + KEY, "restrict " + KEY, KEY + "\n" + KEY,
                     "\n" + KEY, " " + KEY, KEY[:-1], KEY + "=", "ssh-ed25519 " + wrong_type, "ssh-ed25519  " + body,
-                    KEY + " " + "x" * 201, KEY + " \x07"]:
+                    KEY + " " + "x" * 201, KEY + " \x07", KEY + "\n"]:
             self.assertIsNone(ar.ssh_key(bad), repr(bad)[:60])
 
 

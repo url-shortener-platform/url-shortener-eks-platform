@@ -416,6 +416,7 @@ run "bastion_on_is_locked_down" {
       strcontains(output.bastion_user_data, "SuccessExitStatus=3") &&
       strcontains(output.bastion_user_data, "usermod --lock --expiredate 1 \"$u\"") &&
       strcontains(output.bastion_user_data, "rm -f /etc/ssh/authorized_keys/op-*") &&
+      strcontains(output.bastion_user_data, "\ntimezone: Etc/UTC\n") &&
       strcontains(output.bastion_user_data, "rpm -e ec2-instance-connect") &&
       strcontains(output.bastion_user_data, "bootcmd:\n  - [systemctl, mask, --now, amazon-ssm-agent]") &&
       strcontains(output.bastion_user_data, "then systemctl mask --now sshd; fi")
@@ -493,6 +494,7 @@ run "ops_exec_roles_are_pinned_to_one_workflow_each" {
           "arn:aws:ssm:ap-northeast-2:123456789012:parameter/ops/access/used",
           "arn:aws:ssm:ap-northeast-2:123456789012:parameter/ops/access/key",
         ]
+        Condition = { StringEquals = { "ssm:Recursive" = "false" } }
       },
       {
         Sid    = "DeleteOldMarkersAndKeys"
