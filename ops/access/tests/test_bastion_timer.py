@@ -98,6 +98,12 @@ class RunOnceTest(unittest.TestCase):
         self.assertEqual(order, ["lock", "revoke"])
         self.assertEqual(rep["locked"], ["op-0123abcd"])
 
+    def test_revokes_stop_at_budget_and_are_deferred(self):
+        ticks = iter([0.0, 1.0, 31.0])
+        aws = FakeAws([rule("sgr-1", minutes_left=0), rule("sgr-2", minutes_left=0)])
+        rep = bt.run_once(aws, FakeLocal([]), "sg-b", NOW, self.state, clock=lambda: next(ticks), revoke_budget=30.0)
+        self.assertEqual((aws.revoked, rep["revoke_deferred"]), (["sgr-1"], ["sgr-2"]))
+
     def test_account_list_failure_still_revokes(self):
         class BrokenLocal(FakeLocal):
             def list_accounts(self):

@@ -37,3 +37,8 @@ output "bastion_public_ip" {
   description = "bastion 공인 IP(꺼져 있으면 null). 보고·문서에는 가려 쓴다"
   value       = try(aws_instance.bastion[0].public_ip, null)
 }
+
+output "bastion_user_data" {
+  description = "bastion cloud-init 원문(gzip 전). 시험·검토용이며 비밀값은 없다(SG id, 리전, RDS 주소, 타이머 코드)"
+  value       = local.bastion_user_data
+}

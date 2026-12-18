@@ -17,6 +17,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -24,12 +25,17 @@ import access_rules as ar  # noqa: E402
 
 STALE_AFTER = dt.timedelta(minutes=5)
 HANDLED_ERRORS = 3
+REVOKE_BUDGET = 30.0  # 초. systemd TimeoutStartSec=50 안에서 조회(최악 약 31초)와 겹쳐도 끝나게
 
 
 def run_once(aws: Any, local: Any, group_id: str, now: dt.datetime, state_path: str,
-             core_sources: Sequence[str] = ()) -> Dict[str, Any]:
+             core_sources: Sequence[str] = (), clock: Callable[[], float] = time.monotonic,
+             revoke_budget: float = REVOKE_BUDGET) -> Dict[str, Any]:
     """조회·판정 → 계정 잠금·세션 끊기 → 규칙 삭제 순서. 잠금을 먼저 해서, 규칙 삭제가 느려 시간 제한(systemd)에
-    걸려도 만료 계정의 세션은 이미 끊겨 있게 한다(규칙 삭제는 1회 예약·ops-sweep도 한다)."""
+    걸려도 만료 계정의 세션은 이미 끊겨 있게 한다(규칙 삭제는 1회 예약·ops-sweep도 한다).
+    규칙 삭제는 시작부터 revoke_budget초까지만 하고 남은 것은 다음 회차로 미룬다(시간 제한으로 실패해 비상 잠금이
+    살아 있는 승인 계정까지 잠그지 않게)."""
+    started = clock()
     now = now.astimezone(dt.timezone.utc).replace(microsecond=0)
     report: Dict[str, Any] = {"at": ar.utc_text(now), "revoked": [], "revoke_errors": [], "locked": [], "lock_errors": []}
     revoke: List[Tuple[str, List[str]]] = []
@@ -57,7 +63,10 @@ def run_once(aws: Any, local: Any, group_id: str, now: dt.datetime, state_path: 
                 report["locked"].append(name)
         except Exception as e:  # noqa: BLE001
             report["lock_errors"].append({"account": name, "error": _err(e)})
-    for rule_id, reasons in revoke:
+    for i, (rule_id, reasons) in enumerate(revoke):
+        if clock() - started > revoke_budget:
+            report["revoke_deferred"] = [r for r, _ in revoke[i:]]
+            break
         try:
             aws.revoke(group_id, rule_id)
             report["revoked"].append({"rule_id": rule_id, "reasons": reasons})
@@ -216,9 +225,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:  # pragma: no cover - bas
     aws, group_id, core = load(a.config)
     report = run_once(aws, LocalAccounts(), group_id, dt.datetime.now(dt.timezone.utc), a.state, core)
     print(json.dumps(report, ensure_ascii=False, separators=(",", ":")))
-    # 처리한 오류는 3(systemd SuccessExitStatus=3: 잠금 판정은 이미 했으므로 비상 잠금을 부르지 않음).
-    # 잡지 못한 예외(1)·시간 제한·import 실패는 실패로 끝나 OnFailure의 비상 잠금(모든 요청 계정)이 돈다.
-    return HANDLED_ERRORS if report.get("lookup_error") or report["revoke_errors"] or report["lock_errors"] else 0
+    # 잠금 자체가 실패했으면(passwd 읽기·usermod·pkill) 1: OnFailure의 비상 잠금(모든 요청 계정)이 돈다.
+    # 조회·규칙 삭제 오류는 3(systemd SuccessExitStatus=3: 잠금 판정은 했고 규칙은 1회 예약·ops-sweep도 지운다).
+    # 잡지 못한 예외(1)·시간 제한·import 실패도 실패로 끝나 비상 잠금이 돈다.
+    if report["lock_errors"]:
+        return 1
+    return HANDLED_ERRORS if report.get("lookup_error") or report["revoke_errors"] else 0
 
 
 if __name__ == "__main__":  # pragma: no cover

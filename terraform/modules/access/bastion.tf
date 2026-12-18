@@ -59,9 +59,10 @@ locals {
   })
 
   # 파일을 먼저 쓰고(write_files는 runcmd보다 앞 단계) 타이머는 runcmd 마지막에 켠다.
+  # 인스턴스에는 gzip으로 넣는다(EC2 user data 16KB 한도, cloud-init이 풀어 읽음). 원문은 출력 bastion_user_data.
   bastion_user_data = templatefile("${path.module}/bastion-cloud-init.yaml.tftpl", {
-    rules_gz     = base64gzip(file("${local.code_dir}/access_rules.py"))
-    timer_gz     = base64gzip(file("${local.code_dir}/bastion_timer.py"))
+    rules_py     = file("${local.code_dir}/access_rules.py")
+    timer_py     = file("${local.code_dir}/bastion_timer.py")
     timer_config = local.timer_config
     permit_open  = join(" ", [for h in var.rds_hosts : "${h}:5432"])
   })
@@ -76,7 +77,7 @@ resource "aws_instance" "bastion" {
   vpc_security_group_ids      = [aws_security_group.bastion.id]
   associate_public_ip_address = true
   iam_instance_profile        = aws_iam_instance_profile.bastion.name
-  user_data                   = local.bastion_user_data
+  user_data_base64            = base64gzip(local.bastion_user_data)
   user_data_replace_on_change = true
 
   # IMDSv2만, 홉 1: 인스턴스 밖(터널 너머 포함)에서 역할 자격을 꺼내지 못한다.

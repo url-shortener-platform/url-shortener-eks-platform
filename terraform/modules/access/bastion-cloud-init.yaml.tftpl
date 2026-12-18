@@ -1,16 +1,19 @@
 #cloud-config
-# ops access bastion (ops-agent stage 6-2b). Files first, timer last.
+# ops access bastion (ops-agent stage 6-2b). Files first, timer last. The whole document is gzipped (EC2 16KB limit).
+# bootcmd runs early on every boot: no SSM agent window, even if Default Host Management is on in the account.
+bootcmd:
+  - [systemctl, mask, --now, amazon-ssm-agent]
 write_files:
   - path: /opt/ops-access/access_rules.py
     owner: root:root
     permissions: "0644"
-    encoding: gz+b64
-    content: ${rules_gz}
+    content: |
+      ${indent(6, rules_py)}
   - path: /opt/ops-access/bastion_timer.py
     owner: root:root
     permissions: "0644"
-    encoding: gz+b64
-    content: ${timer_gz}
+    content: |
+      ${indent(6, timer_py)}
   - path: /etc/ops-access/config.json
     owner: root:root
     permissions: "0644"
@@ -25,6 +28,7 @@ write_files:
       PasswordAuthentication no
       KbdInteractiveAuthentication no
       AuthorizedKeysFile /etc/ssh/authorized_keys/%u
+      AuthorizedKeysCommand none
       AllowGroups ops-access
       PermitTTY no
       ForceCommand /usr/sbin/nologin
@@ -94,12 +98,13 @@ write_files:
       [Install]
       WantedBy=timers.target
 runcmd:
-  # No admin side doors: EC2 Instance Connect adds an AuthorizedKeysCommand on the sshd command line,
-  # and the SSM agent could open sessions if Default Host Management is on in the account.
+  # No admin side doors: EC2 Instance Connect adds an AuthorizedKeysCommand on the sshd command line
+  # (a systemd drop-in), which the config file cannot override. Remove it; if any AuthorizedKeysCommand is
+  # still on the sshd unit, keep sshd masked (fail closed: no SSH at all rather than a side door).
   - [sh, -c, "rpm -q ec2-instance-connect && rpm -e ec2-instance-connect || true"]
-  - [systemctl, mask, --now, amazon-ssm-agent]
   - [groupadd, --system, --force, ops-access]
   - [install, -d, -o, root, -g, root, -m, "0755", /etc/ssh/authorized_keys]
   - [systemctl, daemon-reload]
+  - [sh, -c, "if systemctl cat sshd.service | grep -qi authorizedkeyscommand; then systemctl mask --now sshd; fi"]
   - [sh, -c, "sshd -t && systemctl restart sshd"]
   - [systemctl, enable, --now, ops-access-timer.timer]

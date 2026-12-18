@@ -89,6 +89,9 @@ run "bastion_is_off_by_default_and_function_is_wired" {
       aws_cloudwatch_metric_alarm.revoke_failed.dimensions["QueueName"] == "urlshortener-access-revoke-dlq" &&
       aws_cloudwatch_metric_alarm.revoke_failed.metric_name == "NumberOfMessagesSent" &&
       aws_cloudwatch_metric_alarm.revoke_failed.statistic == "Sum" &&
+      aws_cloudwatch_metric_alarm.revoke_failed.period == 60 &&
+      aws_cloudwatch_metric_alarm.revoke_failed.evaluation_periods == 15 &&
+      aws_cloudwatch_metric_alarm.revoke_failed.datapoints_to_alarm == 1 &&
       aws_cloudwatch_metric_alarm.revoke_failed.threshold == 0
     )
     error_message = "회수 실패 알람은 실패 큐에 새 메시지가 들어올 때마다 울려야 합니다(쌓인 수로 보면 ALARM에 머물러 뒤의 실패를 가림)."
@@ -362,10 +365,10 @@ run "bastion_on_is_locked_down" {
   }
   assert {
     condition = (
-      strcontains(aws_instance.bastion[0].user_data, "PermitOpen primary.test.ap-northeast-2.rds.amazonaws.com:5432 replica.test.ap-northeast-2.rds.amazonaws.com:5432") &&
-      strcontains(aws_instance.bastion[0].user_data, "ForceCommand /usr/sbin/nologin") &&
-      strcontains(aws_instance.bastion[0].user_data, "AllowGroups ops-access") &&
-      strcontains(aws_instance.bastion[0].user_data, "{\"core_sources\":[],\"group_id\":\"sg-0bastion0000000000\",\"region\":\"ap-northeast-2\"}")
+      strcontains(output.bastion_user_data, "PermitOpen primary.test.ap-northeast-2.rds.amazonaws.com:5432 replica.test.ap-northeast-2.rds.amazonaws.com:5432") &&
+      strcontains(output.bastion_user_data, "ForceCommand /usr/sbin/nologin") &&
+      strcontains(output.bastion_user_data, "AllowGroups ops-access") &&
+      strcontains(output.bastion_user_data, "{\"core_sources\":[],\"group_id\":\"sg-0bastion0000000000\",\"region\":\"ap-northeast-2\"}")
     )
     error_message = "sshd는 RDS 5432 터널만 허용하고, 타이머 설정은 bastion SG를 가리켜야 합니다."
   }
@@ -375,6 +378,7 @@ run "bastion_on_is_locked_down" {
       "PasswordAuthentication no",
       "KbdInteractiveAuthentication no",
       "AuthorizedKeysFile /etc/ssh/authorized_keys/%u",
+      "AuthorizedKeysCommand none",
       "PermitTTY no",
       "AllowTcpForwarding local",
       "AllowStreamLocalForwarding no",
@@ -382,27 +386,29 @@ run "bastion_on_is_locked_down" {
       "X11Forwarding no",
       "PermitTunnel no",
       "GatewayPorts no",
-    ] : strcontains(aws_instance.bastion[0].user_data, "\n      ${line}\n")])
+    ] : strcontains(output.bastion_user_data, "\n      ${line}\n")])
     error_message = "sshd 잠금 설정 줄(비밀번호·TTY·전달 제한·키 파일 위치)이 모두 있어야 합니다."
   }
   assert {
     condition = (
-      strcontains(aws_instance.bastion[0].user_data, "OnFailure=ops-access-failsafe.service") &&
-      strcontains(aws_instance.bastion[0].user_data, "SuccessExitStatus=3") &&
-      strcontains(aws_instance.bastion[0].user_data, "usermod --lock --expiredate 1 \"$u\"") &&
-      strcontains(aws_instance.bastion[0].user_data, "rpm -e ec2-instance-connect") &&
-      strcontains(aws_instance.bastion[0].user_data, "[systemctl, mask, --now, amazon-ssm-agent]")
+      strcontains(output.bastion_user_data, "OnFailure=ops-access-failsafe.service") &&
+      strcontains(output.bastion_user_data, "SuccessExitStatus=3") &&
+      strcontains(output.bastion_user_data, "usermod --lock --expiredate 1 \"$u\"") &&
+      strcontains(output.bastion_user_data, "rpm -e ec2-instance-connect") &&
+      strcontains(output.bastion_user_data, "bootcmd:\n  - [systemctl, mask, --now, amazon-ssm-agent]") &&
+      strcontains(output.bastion_user_data, "then systemctl mask --now sshd; fi")
     )
     error_message = "타이머가 비정상으로 끝나면 모든 요청 계정을 잠그는 비상 유닛이 있어야 하고, EC2 Instance Connect·SSM 에이전트 입구는 막아야 합니다."
   }
   assert {
     # 설정 파일(write_files)이 타이머 켜기(runcmd 마지막)보다 앞에 있어야 한다.
-    condition     = length(split("/etc/ops-access/config.json", aws_instance.bastion[0].user_data)[0]) < length(split("enable, --now, ops-access-timer.timer", aws_instance.bastion[0].user_data)[0])
+    condition     = length(split("/etc/ops-access/config.json", output.bastion_user_data)[0]) < length(split("enable, --now, ops-access-timer.timer", output.bastion_user_data)[0])
     error_message = "타이머 설정 파일을 타이머보다 먼저 배치해야 합니다."
   }
   assert {
-    condition     = length(aws_instance.bastion[0].user_data) < 16384
-    error_message = "user_data는 16KB 아래여야 합니다(EC2 한도)."
+    # 인스턴스에는 원문을 gzip해 넣는다. EC2 한도는 base64 전 16KB(base64로 약 21.8KB).
+    condition     = aws_instance.bastion[0].user_data_base64 == base64gzip(output.bastion_user_data) && length(aws_instance.bastion[0].user_data_base64) < 21800
+    error_message = "bastion user_data는 cloud-init 원문의 gzip이어야 하고 16KB 아래여야 합니다(EC2 한도)."
   }
 }
 

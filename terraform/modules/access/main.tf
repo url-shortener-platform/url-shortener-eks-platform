@@ -95,14 +95,16 @@ resource "aws_sqs_queue" "revoke_dlq" {
 }
 
 resource "aws_cloudwatch_metric_alarm" "revoke_failed" {
-  alarm_name          = "${var.name_prefix}-access-revoke-failed"
-  alarm_description   = "ops access: a revoke schedule failed and went to the DLQ. NotFound means the rule was already gone (harmless). ops-sweep drains and classifies the queue"
-  namespace           = "AWS/SQS"
-  metric_name         = "NumberOfMessagesSent"
-  dimensions          = { QueueName = aws_sqs_queue.revoke_dlq.name }
-  statistic           = "Sum"
-  period              = 300
-  evaluation_periods  = 1
+  alarm_name        = "${var.name_prefix}-access-revoke-failed"
+  alarm_description = "ops access: a revoke schedule failed and went to the DLQ. NotFound means the rule was already gone (harmless). ops-sweep drains and classifies the queue"
+  namespace         = "AWS/SQS"
+  metric_name       = "NumberOfMessagesSent"
+  dimensions        = { QueueName = aws_sqs_queue.revoke_dlq.name }
+  statistic         = "Sum"
+  # 1분 지표를 15분 창으로 본다: 오래 쉬던 큐의 첫 지표가 늦게 와도 놓치지 않게(3.5 리허설에서 확인).
+  period              = 60
+  evaluation_periods  = 15
+  datapoints_to_alarm = 1
   threshold           = 0
   comparison_operator = "GreaterThanThreshold"
   treat_missing_data  = "notBreaching"
