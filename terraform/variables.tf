@@ -143,3 +143,10 @@ variable "rds_allocated_storage" {
   description = "RDS 초기 저장공간 GB(surface.auto.tfvars.json)"
   type        = number
 }
+
+# 접근 bastion(ops-agent 6단계-2b). 기본 꺼짐. 켤 때만 시간당 비용(인스턴스·공인 IPv4)이 붙는다.
+variable "access_bastion_enabled" {
+  description = "접근 bastion을 켤지(modules/access). 켜고 끄기는 사용자 터미널 apply"
+  type        = bool
+  default     = false
+}

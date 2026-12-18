@@ -20,7 +20,7 @@ AI 운영 에이전트([url-shortener-ops-agent](https://github.com/url-shortene
 첫 값 파일은 `terraform/surface.auto.tfvars.json`(RDS 인스턴스 종류·저장공간)이며, 값 검증은 `terraform/modules/surface`가 한다.
 DNS 레코드 값 파일 `terraform/dns/surface.auto.tfvars.json`(하위 존 `ops.bidservice.store`, 2단계-8-2)은 `terraform/modules/dns_values`가 검증하고, 같은 규칙을 `checks/catalog.py`의 `dns_record_errors`가 먼저 본다. apply 연결은 4단계다(`terraform/dns/README.md`).
 
-시험: `python3 -m unittest discover -s ops/checks/tests`, `python3 -m unittest discover -s ops/access/tests`, `terraform -chdir=terraform/modules/surface test`, `terraform -chdir=terraform/modules/dns_values test`, `terraform -chdir=terraform/dns test`
+시험: `python3 -m unittest discover -s ops/checks/tests`, `python3 -m unittest discover -s ops/access/tests`, `terraform -chdir=terraform/modules/surface test`, `terraform -chdir=terraform/modules/dns_values test`, `terraform -chdir=terraform/modules/access test`, `terraform -chdir=terraform/dns test`
 
 거절 이유는 사람용 요약(step summary)과 함께 **기계가 읽는 annotation**으로도 남긴다: 제목 `ops-finding`(본문 JSON `{rule, field, reason, allowed, check}`), 비용은 `ops-cost`(`{level, delta_usd, …}`).
 에이전트는 hermes-pr App(checks:read)으로 이 annotation을 읽어 값을 고쳐 다시 낸다(설계 G5, 2회까지). 카탈로그의 `reversible: false` 키는 되돌리기 PR을 열지 않는다(설계 R4).

@@ -1,0 +1,110 @@
+#cloud-config
+# ops access bastion (ops-agent stage 6-2b). Files first, timer last. The whole document is gzipped (EC2 16KB limit).
+# bootcmd runs early on every boot: no SSM agent window, even if Default Host Management is on in the account.
+bootcmd:
+  - [systemctl, mask, --now, amazon-ssm-agent]
+write_files:
+  - path: /opt/ops-access/access_rules.py
+    owner: root:root
+    permissions: "0644"
+    content: |
+      ${indent(6, rules_py)}
+  - path: /opt/ops-access/bastion_timer.py
+    owner: root:root
+    permissions: "0644"
+    content: |
+      ${indent(6, timer_py)}
+  - path: /etc/ops-access/config.json
+    owner: root:root
+    permissions: "0644"
+    content: '${timer_config}'
+  # Loaded before 50-redhat.conf, so these values win (sshd keeps the first value).
+  # Only the ops-access group may log in. No shell, no TTY, local forwarding to RDS 5432 only.
+  - path: /etc/ssh/sshd_config.d/10-ops-access.conf
+    owner: root:root
+    permissions: "0600"
+    content: |
+      PermitRootLogin no
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      AuthorizedKeysFile /etc/ssh/authorized_keys/%u
+      AuthorizedKeysCommand none
+      AllowGroups ops-access
+      PermitTTY no
+      ForceCommand /usr/sbin/nologin
+      AllowTcpForwarding local
+      PermitOpen ${permit_open}
+      AllowStreamLocalForwarding no
+      AllowAgentForwarding no
+      X11Forwarding no
+      PermitTunnel no
+      GatewayPorts no
+      ClientAliveInterval 30
+      ClientAliveCountMax 4
+  - path: /etc/systemd/system/ops-access-timer.service
+    owner: root:root
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=ops access: remove unapproved bastion SG rules, lock expired request accounts
+      After=network-online.target
+      Wants=network-online.target
+      OnFailure=ops-access-failsafe.service
+
+      [Service]
+      Type=oneshot
+      Environment=AWS_MAX_ATTEMPTS=2
+      Environment=AWS_RETRY_MODE=standard
+      ExecStart=/usr/bin/python3 -I /opt/ops-access/bastion_timer.py --config /etc/ops-access/config.json --state /var/lib/ops-access/state.json
+      # 3 = errors the timer handled itself (accounts were still judged). Crash, timeout or import error -> failsafe.
+      SuccessExitStatus=3
+      StateDirectory=ops-access
+      TimeoutStartSec=50
+      NoNewPrivileges=yes
+      PrivateTmp=yes
+  # Fail closed: if a timer run fails, lock every request account and kill its sessions.
+  - path: /opt/ops-access/failsafe.sh
+    owner: root:root
+    permissions: "0755"
+    content: |
+      #!/bin/sh
+      getent passwd | cut -d: -f1 | grep -E '^op-[0-9a-f]{8}$' | while read -r u; do
+        usermod --lock --expiredate 1 "$u"
+        pkill -KILL -u "$u"
+      done
+      exit 0
+  - path: /etc/systemd/system/ops-access-failsafe.service
+    owner: root:root
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=ops access failsafe: lock every request account after a failed timer run
+
+      [Service]
+      Type=oneshot
+      ExecStart=/bin/sh /opt/ops-access/failsafe.sh
+  - path: /etc/systemd/system/ops-access-timer.timer
+    owner: root:root
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=ops access bastion timer, every minute
+
+      [Timer]
+      OnBootSec=30s
+      OnUnitActiveSec=60s
+      AccuracySec=5s
+
+      [Install]
+      WantedBy=timers.target
+runcmd:
+  # No admin side doors: EC2 Instance Connect adds an AuthorizedKeysCommand on the sshd command line
+  # (a systemd drop-in), which the config file cannot override. Remove it; if any AuthorizedKeysCommand is
+  # still on the sshd unit, keep sshd masked (fail closed: no SSH at all rather than a side door).
+  - [sh, -c, "rpm -q ec2-instance-connect && rpm -e ec2-instance-connect || true"]
+  - [groupadd, --system, --force, ops-access]
+  - [install, -d, -o, root, -g, root, -m, "0755", /etc/ssh/authorized_keys]
+  - [systemctl, daemon-reload]
+  - [sh, -c, "if systemctl cat sshd.service | grep -qi authorizedkeyscommand; then systemctl mask --now sshd; fi"]
+  - [sh, -c, "sshd -t && systemctl restart sshd"]
+  - [systemctl, enable, --now, ops-access-timer.timer]

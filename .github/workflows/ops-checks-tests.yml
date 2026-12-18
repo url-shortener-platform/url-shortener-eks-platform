@@ -1,12 +1,14 @@
 name: ops 검사 코드 시험
 
-# 카탈로그·검사 코드(ops/)·접근 부여 코드(ops/access/)와 값 검증 모듈을 바꾸는 PR에서 그 코드 자체를 시험한다(비밀값 없음).
+# 카탈로그·검사 코드(ops/)·접근 부여 코드(ops/access/)·접근 모듈(terraform/modules/access)과 값 검증 모듈을 바꾸는 PR에서
+# 그 코드 자체를 시험한다(비밀값 없음, AWS 접속 없음).
 on:
   pull_request:
     paths:
       - 'ops/**'
       - 'terraform/modules/surface/**'
       - 'terraform/modules/dns_values/**'
+      - 'terraform/modules/access/**'
       - 'terraform/surface.auto.tfvars.json'
       - 'terraform/dns/**'
       - '.github/workflows/ops-*.yml'
@@ -17,6 +19,7 @@ on:
       - 'ops/**'
       - 'terraform/modules/surface/**'
       - 'terraform/modules/dns_values/**'
+      - 'terraform/modules/access/**'
       - 'terraform/dns/**'
 
 permissions:
@@ -50,6 +53,11 @@ jobs:
           terraform test
       - name: DNS 값 검증 모듈 terraform test(NS·SOA·IP·존 밖 이름·비밀값 등 실패 확인)
         working-directory: terraform/modules/dns_values
+        run: |
+          terraform init -backend=false -input=false
+          terraform test
+      - name: 접근 모듈 가짜 provider 시험(정책 문서·bastion 잠금·기본 꺼짐, AWS 접속 없음)
+        working-directory: terraform/modules/access
         run: |
           terraform init -backend=false -input=false
           terraform test

@@ -1,0 +1,28 @@
+# 접근 부여·회수(ops-agent 6단계-2b). 자원은 modules/access에 있고 시험도 그 모듈에서 한다(가짜 provider).
+# bastion은 기본 꺼짐이다. 켜고 끄기: 사용자 터미널에서 -var access_bastion_enabled=true|false로 apply(결정 1).
+# GitHub OIDC 공급자는 terraform/github-oidc가 소유한다. 여기서는 ARN만 만들어 쓴다.
+locals {
+  # github_actions.tf의 sub와 같은 저장소(사용자 지정 sub 형식: owner@id/repo@id). 공개 저장소의 공개 ID다.
+  github_owner     = "url-shortener-platform"
+  github_repo      = "url-shortener-eks-platform"
+  github_repo_id   = "1478972208"
+  github_repo_path = "${local.github_owner}@364376356/${local.github_repo}@${local.github_repo_id}"
+}
+
+module "access" {
+  source = "./modules/access"
+
+  name_prefix           = var.project_name
+  aws_region            = var.aws_region
+  account_id            = var.expected_account_id
+  vpc_id                = module.vpc.vpc_id
+  bastion_subnet_id     = module.vpc.public_subnets[0]
+  rds_security_group_id = aws_security_group.rds.id
+  rds_hosts             = [module.rds.db_instance_address, module.rds_replica.db_instance_address]
+  bastion_enabled       = var.access_bastion_enabled
+
+  oidc_provider_arn = "arn:aws:iam::${var.expected_account_id}:oidc-provider/token.actions.githubusercontent.com"
+  github_repository = "${local.github_owner}/${local.github_repo}"
+  github_repo_path  = local.github_repo_path
+  github_repo_id    = local.github_repo_id
+}

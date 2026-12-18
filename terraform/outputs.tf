@@ -106,3 +106,23 @@ output "rds_replica_endpoint" {
   description = "RDS Read Replica 엔드포인트 (host:port)"
   value       = module.rds_replica.db_instance_endpoint
 }
+# --- 접근 부여(ops-agent 6단계-2b) ------------------------
+output "access_grant_function_name" {
+  description = "부여 함수 이름(access-apply.yml, 6-2c)"
+  value       = module.access.grant_function_name
+}
+
+output "access_apply_role_arn" {
+  description = "access-apply 환경 job의 역할(플랫폼 저장소 변수 ACCESS_APPLY_ROLE_ARN, 6-2c)"
+  value       = module.access.apply_role_arn
+}
+
+output "access_bastion_public_ip" {
+  description = "접근 bastion 공인 IP(꺼져 있으면 null). 보고·문서에는 가려 쓴다"
+  value       = module.access.bastion_public_ip
+}
+
+output "access_revoke_alarm_name" {
+  description = "회수 실패 알람 이름"
+  value       = module.access.revoke_alarm_name
+}

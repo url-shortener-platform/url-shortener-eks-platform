@@ -1,0 +1,44 @@
+output "bastion_security_group_id" {
+  description = "bastion SG. 핵심 root의 RDS SG가 이 SG에서 오는 5432를 받는다"
+  value       = aws_security_group.bastion.id
+}
+
+output "grant_function_name" {
+  description = "부여 함수 이름(access-apply.yml이 부른다, 6-2c)"
+  value       = aws_lambda_function.grant.function_name
+}
+
+output "apply_role_arn" {
+  description = "access-apply 환경 job이 맡을 역할. 비밀이 아니다(플랫폼 저장소 변수 ACCESS_APPLY_ROLE_ARN, 6-2c)"
+  value       = aws_iam_role.apply.arn
+}
+
+output "schedule_group_name" {
+  description = "회수 1회 예약 그룹"
+  value       = aws_scheduler_schedule_group.access.name
+}
+
+output "revoke_dlq_url" {
+  description = "회수 실패 큐(ops-sweep이 읽는다, 6-2c)"
+  value       = aws_sqs_queue.revoke_dlq.url
+}
+
+output "revoke_alarm_name" {
+  description = "회수 실패 알람"
+  value       = aws_cloudwatch_metric_alarm.revoke_failed.alarm_name
+}
+
+output "bastion_instance_id" {
+  description = "bastion 인스턴스 ID(꺼져 있으면 null)"
+  value       = try(aws_instance.bastion[0].id, null)
+}
+
+output "bastion_public_ip" {
+  description = "bastion 공인 IP(꺼져 있으면 null). 보고·문서에는 가려 쓴다"
+  value       = try(aws_instance.bastion[0].public_ip, null)
+}
+
+output "bastion_user_data" {
+  description = "bastion cloud-init 원문(gzip 전). 시험·검토용이며 비밀값은 없다(SG id, 리전, RDS 주소, 타이머 코드)"
+  value       = local.bastion_user_data
+}

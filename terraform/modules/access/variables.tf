@@ -1,0 +1,117 @@
+variable "name_prefix" {
+  description = "자원 이름 앞머리(핵심 root의 project_name)"
+  type        = string
+}
+
+variable "aws_region" {
+  description = "AWS 리전"
+  type        = string
+}
+
+variable "account_id" {
+  description = "AWS 계정 ID(정책 ARN을 이 계정으로 좁힌다)"
+  type        = string
+
+  validation {
+    condition     = can(regex("^[0-9]{12}$", var.account_id))
+    error_message = "account_id는 숫자 12자리여야 합니다."
+  }
+}
+
+variable "vpc_id" {
+  description = "bastion SG를 둘 VPC"
+  type        = string
+}
+
+variable "bastion_subnet_id" {
+  description = "bastion을 둘 공인 서브넷(요청자 공인 IP에서 SSH로 들어온다)"
+  type        = string
+}
+
+variable "rds_security_group_id" {
+  description = "RDS SG. bastion SG의 5432 출구 대상"
+  type        = string
+}
+
+variable "rds_hosts" {
+  description = "요청자 터널이 열 수 있는 RDS 주소(sshd PermitOpen). 이 주소의 5432 말고는 열 수 없다"
+  type        = list(string)
+
+  validation {
+    condition     = length(var.rds_hosts) > 0 && alltrue([for h in var.rds_hosts : can(regex("^[A-Za-z0-9.-]+$", h))])
+    error_message = "rds_hosts는 비어 있지 않은 호스트 이름 목록이어야 합니다."
+  }
+}
+
+variable "bastion_enabled" {
+  description = "bastion을 켤지. 기본 꺼짐(결정 ㉯). 켜고 끄는 것은 사용자 터미널 apply(결정 1)"
+  type        = bool
+  default     = false
+}
+
+variable "bastion_instance_type" {
+  description = "bastion 인스턴스 종류. AMI가 arm64라 t4g만 받는다"
+  type        = string
+  default     = "t4g.nano"
+
+  validation {
+    condition     = can(regex("^t4g\\.(nano|micro|small)$", var.bastion_instance_type))
+    error_message = "bastion_instance_type은 t4g.nano, t4g.micro, t4g.small 중 하나여야 합니다(arm64 AMI)."
+  }
+}
+
+variable "bastion_ami_parameter" {
+  description = "AL2023 arm64 AMI의 AWS 공개 SSM 파라미터(bastion 타이머는 이 AMI의 python3.9·aws CLI v2를 쓴다)"
+  type        = string
+  default     = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64"
+}
+
+variable "oidc_provider_arn" {
+  description = "GitHub OIDC 공급자 ARN(terraform/github-oidc 소유)"
+  type        = string
+}
+
+variable "github_repository" {
+  description = "플랫폼 저장소 owner/name(job_workflow_ref 조건)"
+  type        = string
+}
+
+variable "github_repo_path" {
+  description = "사용자 지정 sub 형식의 저장소 부분: owner@owner_id/repo@repo_id"
+  type        = string
+}
+
+variable "github_repo_id" {
+  description = "플랫폼 저장소 숫자 ID(repository_id 조건)"
+  type        = string
+}
+
+variable "apply_environment" {
+  description = "부여 함수를 부를 수 있는 GitHub 환경(필수 승인자·main만, 6-2c에서 사용자가 만듦)"
+  type        = string
+  default     = "access-apply"
+}
+
+variable "apply_workflow" {
+  description = "부여 함수를 부를 수 있는 workflow 경로(6-2c)"
+  type        = string
+  default     = ".github/workflows/access-apply.yml"
+}
+
+variable "schedule_group_name" {
+  description = "회수 1회 예약 그룹. 부여 함수의 ACCESS_SCHEDULE_GROUP"
+  type        = string
+  default     = "ops-access"
+}
+
+variable "log_retention_days" {
+  description = "부여 함수 로그 보관 일수(접근 부여 감사 기록)"
+  type        = number
+  default     = 90
+}
+
+variable "alarm_actions" {
+  description = "회수 실패(실패 큐에 메시지) 알람의 알림 대상 ARN. 비면 알람 상태만 남고 ops-sweep이 읽는다(6-2c)"
+  type        = list(string)
+  default     = []
+}
