@@ -46,6 +46,16 @@ USED_PARAM_PREFIX = "/ops/access/used/"
 KEY_PARAM_PREFIX = "/ops/access/key/"
 ACCOUNT_GROUP = "ops-access"
 SCHEDULE_PREFIX = "ops-access-"
+# 6-2e: 요청 번호별 DB 계정(op_<8자리>, OS 계정 op-<8자리>와 짝)과 그 회수 1회 예약(DB 회수 함수 호출).
+DB_SCHEDULE_PREFIX = "ops-access-db-"
+DB_USER_RE = re.compile(r"^op_[0-9a-f]{8}\Z")
+
+
+def db_user(rid: str) -> str:
+    """요청 번호(op-xxxxxxxx)의 DB 역할 이름. 형식이 아니면 ValueError."""
+    if not isinstance(rid, str) or not RID_RE.match(rid):
+        raise ValueError("요청 번호 형식이 아님")
+    return "op_" + rid[3:]
 
 
 def utc_text(t: dt.datetime) -> str:

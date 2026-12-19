@@ -1,6 +1,7 @@
 """접근 부여 함수 시험(가짜 AWS, 네트워크 없음, ops-agent 6단계-2a)."""
 import base64
 import datetime as dt
+import io
 import json
 import sys
 import unittest
@@ -15,7 +16,9 @@ IP, SALT, RID, ALIAS = "8.8.8.8/32", "c0ffee" * 6, "op-0123abcd", "jh-home"
 NOT_AFTER = "2026-12-18T06:30:00Z"
 KEY = "ssh-ed25519 " + base64.b64encode(ar.KEY_BLOB_HEAD + bytes(range(32))).decode()
 KEY2 = "ssh-ed25519 " + base64.b64encode(ar.KEY_BLOB_HEAD + bytes(range(1, 33))).decode()
-CFG = {"group_id": "sg-bastion", "schedule_group": "ops-access", "schedule_role_arn": "arn:role/sched", "dlq_arn": "arn:sqs/dlq"}
+CFG = {"group_id": "sg-bastion", "schedule_group": "ops-access", "schedule_role_arn": "arn:role/sched", "dlq_arn": "arn:sqs/dlq",
+       "db_create_arn": "arn:fn/db-create", "db_revoke_arn": "arn:fn/db-revoke", "db_dlq_arn": "arn:sqs/db-dlq"}
+DB_USER = "op_0123abcd"
 
 
 SLEPT, LOGS = [], []
@@ -50,6 +53,8 @@ class FakeAws:
         self.fail = {}
         self.tamper = None
         self.describe_none = 0
+        self.db_schedules, self.db_roles, self.db_revokes = {}, set(), []
+        self.db_result = None  # None이면 정상 생성 결과
 
     def _maybe_fail(self, name):
         self.calls.append(name)
@@ -89,6 +94,23 @@ class FakeAws:
         self._maybe_fail("create_schedule")
         self.schedules[name] = {"group": group, "at": at, "gid": gid, "rule_id": rule_id, "role": role, "dlq": dlq}
 
+    def create_db_schedule(self, group, name, at, fn, role, dlq, rid):
+        self._maybe_fail("create_db_schedule")
+        self.db_schedules[name] = {"group": group, "at": at, "fn": fn, "role": role, "dlq": dlq, "rid": rid}
+
+    def create_db(self, fn, rid, expires):
+        self._maybe_fail("create_db")
+        self.db_call = (fn, rid, expires)
+        if self.db_result is not None:
+            return self.db_result
+        self.db_roles.add("op_" + rid[3:])
+        return {"outcome": "created", "rid": rid, "db_user": "op_" + rid[3:], "valid_until": expires, "replica_ready": True}
+
+    def revoke_db(self, fn, rid):
+        self._maybe_fail("revoke_db")
+        self.db_revokes.append((fn, rid))
+        self.db_roles.discard("op_" + rid[3:])
+
     def delete_schedule(self, group, name):
         self._maybe_fail("delete_schedule")
         self.schedules.pop(name, None)
@@ -117,7 +139,14 @@ class GrantTest(unittest.TestCase):
         aws = FakeAws()
         res = grant_(event(), aws, NOW, CFG)
         self.assertEqual(res["outcome"], "granted", res)
-        self.assertEqual(aws.calls, ["get_ip", "claim", "put_key", "authorize", "create_schedule", "describe_rule"])
+        self.assertEqual(aws.calls, ["get_ip", "claim", "put_key", "authorize", "create_schedule", "describe_rule",
+                                     "create_db_schedule", "create_db"])
+        self.assertEqual((res["db_user"], res["db_schedule"], res["replica_ready"]), (DB_USER, "ops-access-db-" + RID, True))
+        # DB 회수 예약이 생성보다 먼저, 규칙과 같은 만료로, DB 회수 함수를 부른다
+        self.assertEqual(aws.db_schedules, {"ops-access-db-" + RID: {
+            "group": "ops-access", "at": "2026-12-18T07:00:00Z", "fn": "arn:fn/db-revoke", "role": "arn:role/sched",
+            "dlq": "arn:sqs/db-dlq", "rid": RID}})
+        self.assertEqual(aws.db_call, ("arn:fn/db-create", RID, "2026-12-18T07:00:00Z"))
         self.assertEqual(res["expires"], "2026-12-18T07:00:00Z")
         # 공개키는 주석을 버린 정규형으로, 규칙 만료와 같은 만료를 붙여 요청 번호별로 옮겨 쓴다(타이머가 대조)
         self.assertEqual(aws.keys, {RID: {"rid": RID, "key": KEY, "expires": "2026-12-18T07:00:00Z"}})
@@ -314,7 +343,7 @@ class GrantTest(unittest.TestCase):
         self.assertIn("claim", aws.calls)
         self.assertNotIn("authorize", aws.calls)
         aws = FakeAws()
-        res = g.grant(event(), aws, NOW, CFG, sleep=SLEPT.append, time_left=lambda: 100.0)
+        res = g.grant(event(), aws, NOW, CFG, sleep=SLEPT.append, time_left=lambda: 170.0)
         self.assertEqual(res["outcome"], "granted")
 
     def test_sweep_waits_for_lagging_rule(self):
@@ -338,7 +367,7 @@ class GrantTest(unittest.TestCase):
 
     def test_results_carry_only_error_codes(self):
         secret = "User: arn:aws:sts::123456789012:assumed-role/fn/x is not authorized; peer 8.8.8.8/32"
-        for step in ["get_ip", "claim", "put_key", "authorize", "create_schedule"]:
+        for step in ["get_ip", "claim", "put_key", "authorize", "create_schedule", "create_db_schedule", "create_db"]:
             aws = FakeAws()
             aws.fail[step] = FakeError("UnauthorizedOperation", secret)
             res = grant_(event(), aws, NOW, CFG)
@@ -353,6 +382,95 @@ class GrantTest(unittest.TestCase):
                 return "only-one"
         res = grant_(event(), OddAws(), NOW, CFG)
         self.assertEqual((res["outcome"], res["check"]), ("refused", "unexpected"))
+
+
+class GrantDbTest(unittest.TestCase):
+    """6-2e: DB 계정 단계. 회수 예약 먼저, 생성이 확인되지 않으면 회수 요청 + 규칙 삭제(예약은 남김)."""
+
+    def assert_undone(self, aws, res, step):
+        self.assertEqual((res["outcome"], res["step"], res["rule_left"]), ("failed", step, False), res)
+        self.assertEqual(aws.rules, {})
+        self.assertIn("ops-access-" + RID, aws.schedules)  # 규칙 회수 예약은 뒷받침으로 남긴다
+
+    def test_db_schedule_failure_creates_no_db_role(self):
+        aws = FakeAws()
+        aws.fail["create_db_schedule"] = FakeError("ServiceQuotaExceededException")
+        res = grant_(event(), aws, NOW, CFG)
+        self.assert_undone(aws, res, "db_schedule")
+        self.assertNotIn("create_db", aws.calls)
+        self.assertNotIn("revoke_db", aws.calls)
+        self.assertNotIn("db_user", res)
+        self.assertNotIn("db_schedule", res)
+
+    def test_create_call_error_requests_revoke_and_removes_rule(self):
+        aws = FakeAws()
+        aws.fail["create_db"] = FakeError("ReadTimeoutError", "10.0.1.5")
+        res = grant_(event(), aws, NOW, CFG)
+        self.assert_undone(aws, res, "db")
+        self.assertEqual((res["db_revoke"], aws.db_revokes), ("requested", [("arn:fn/db-revoke", RID)]))
+        self.assertIn("ops-access-db-" + RID, aws.db_schedules)  # DB 회수 예약도 남긴다
+        self.assertNotIn("10.0.1.5", json.dumps(res))
+
+    def test_create_not_created_or_mismatched_is_undone(self):
+        for result in ({"outcome": "failed", "step": "verify", "reason": "x"}, {"outcome": "refused", "reason": "x"},
+                       {"outcome": "created", "db_user": "op_ffffffff", "valid_until": "2026-12-18T07:00:00Z"},
+                       {"outcome": "created", "db_user": DB_USER, "valid_until": "2026-12-18T08:00:00Z"},
+                       "created", ["created"]):
+            aws = FakeAws()
+            aws.db_result = result
+            res = grant_(event(), aws, NOW, CFG)
+            self.assert_undone(aws, res, "db")
+            self.assertEqual(res["db_revoke"], "requested", result)
+
+    def test_revoke_request_failure_is_reported(self):
+        aws = FakeAws()
+        aws.db_result = {"outcome": "failed", "step": "create"}
+        aws.fail["revoke_db"] = FakeError("TooManyRequestsException")
+        res = grant_(event(), aws, NOW, CFG)
+        self.assert_undone(aws, res, "db")
+        self.assertEqual(res["db_revoke"], "failed")
+        self.assertIn("TooManyRequestsException", res["reason"])
+
+    def test_db_and_rule_undo_both_failing(self):
+        aws = FakeAws()
+        aws.fail["create_db"] = FakeError("ServiceException")
+        aws.fail["revoke"] = FakeError("RequestLimitExceeded")
+        res = grant_(event(), aws, NOW, CFG)
+        self.assertEqual((res["outcome"], res["rule_left"], res["db_revoke"]), ("failed", True, "requested"))
+
+    def test_low_time_before_db_undoes_rule_without_touching_db(self):
+        left = iter([170.0, 170.0, 109.0])
+        aws = FakeAws()
+        res = g.grant(event(), aws, NOW, CFG, sleep=SLEPT.append, time_left=lambda: next(left))
+        self.assertEqual((res["outcome"], res["step"]), ("failed", "db_time"))
+        self.assertEqual(aws.rules, {})
+        self.assertNotIn("create_db_schedule", aws.calls)
+        self.assertNotIn("db_user", res)  # DB 계정이 있었던 것처럼 보이지 않게(검토 11)
+        self.assertNotIn("db_schedule", res)
+
+    def test_low_time_after_db_schedule_stops_before_create(self):
+        left = iter([170.0, 170.0, 120.0, 89.0])
+        aws = FakeAws()
+        res = g.grant(event(), aws, NOW, CFG, sleep=SLEPT.append, time_left=lambda: next(left))
+        self.assertEqual((res["outcome"], res["step"]), ("failed", "db_time"))
+        self.assertEqual(aws.rules, {})
+        self.assertNotIn("create_db", aws.calls)
+        self.assertEqual(res["db_schedule"], "ops-access-db-" + RID)  # 예약은 만들어졌고 남긴다
+        self.assertNotIn("db_user", res)
+
+    def test_undo_closes_rule_before_requesting_db_revoke(self):
+        aws = FakeAws()
+        aws.fail["create_db"] = FakeError("ReadTimeoutError")
+        res = grant_(event(), aws, NOW, CFG)
+        self.assertEqual(aws.calls[-2:], ["revoke", "revoke_db"])
+        self.assertEqual(res["db_user"], DB_USER)  # 생성을 시도했으면 이름을 싣는다(되돌리기 대상)
+
+    def test_missing_db_config_refuses_before_aws(self):
+        for key in ("db_create_arn", "db_revoke_arn", "db_dlq_arn"):
+            aws = FakeAws()
+            res = grant_(event(), aws, NOW, dict(CFG, **{key: ""}))
+            self.assertEqual((res["outcome"], res["check"]), ("refused", "config"), key)
+            self.assertEqual(aws.calls, [])
 
 
 class FakeError(Exception):
@@ -411,6 +529,37 @@ class Boto3AwsTest(unittest.TestCase):
         self.assertIsNone(aws.describe_rule("sg-other", "sgr-9"))
         aws.revoke("sg-b", "sgr-9")
         self.assertEqual(ec2.calls[-1], ("revoke_security_group_ingress", {"GroupId": "sg-b", "SecurityGroupRuleIds": ["sgr-9"]}))
+
+    def test_db_call_shapes(self):
+        sch, lam, lam_create = FakeClient(), FakeClient({"invoke": {"StatusCode": 202}}), FakeClient()
+        lam_create.responses["invoke"] = {"StatusCode": 200, "Payload": io.BytesIO(b'{"outcome": "created"}')}
+        aws = g.Boto3Aws(FakeClient(), FakeClient(), sch, lam, lam_create)
+        aws.create_db_schedule("ops-access", "ops-access-db-" + RID, "2026-12-18T07:00:00Z", "arn:fn/rev", "arn:role",
+                               "arn:dbdlq", RID)
+        s = sch.calls[0][1]
+        self.assertEqual((s["Name"], s["GroupName"], s["ScheduleExpression"], s["ActionAfterCompletion"]),
+                         ("ops-access-db-" + RID, "ops-access", "at(2026-12-18T07:00:00)", "DELETE"))
+        self.assertEqual((s["Target"]["Arn"], json.loads(s["Target"]["Input"]), s["Target"]["DeadLetterConfig"]),
+                         ("arn:fn/rev", {"rid": RID}, {"Arn": "arn:dbdlq"}))
+        self.assertTrue(s["Description"].isascii())
+        self.assertEqual(aws.create_db("arn:fn/create", RID, "2026-12-18T07:00:00Z"), {"outcome": "created"})
+        name, kw = lam_create.calls[0]
+        self.assertEqual((name, kw["FunctionName"], kw["InvocationType"], json.loads(kw["Payload"])),
+                         ("invoke", "arn:fn/create", "RequestResponse", {"rid": RID, "expires": "2026-12-18T07:00:00Z"}))
+        aws.revoke_db("arn:fn/rev", RID)
+        name, kw = lam.calls[0]
+        self.assertEqual((kw["FunctionName"], kw["InvocationType"], json.loads(kw["Payload"])),
+                         ("arn:fn/rev", "Event", {"rid": RID}))
+
+    def test_db_call_errors(self):
+        lam_create = FakeClient({"invoke": {"StatusCode": 200, "FunctionError": "Unhandled",
+                                            "Payload": io.BytesIO(b'{"errorMessage": "10.0.1.5"}')}})
+        aws = g.Boto3Aws(FakeClient(), FakeClient(), FakeClient(), FakeClient({"invoke": {"StatusCode": 500}}), lam_create)
+        with self.assertRaises(RuntimeError) as cm:
+            aws.create_db("arn:fn/create", RID, "2026-12-18T07:00:00Z")
+        self.assertNotIn("10.0.1.5", str(cm.exception))
+        with self.assertRaises(RuntimeError):
+            aws.revoke_db("arn:fn/rev", RID)
 
     def test_error_codes(self):
         aws = g.Boto3Aws(FakeClient(errors={"revoke_security_group_ingress": FakeError("InvalidSecurityGroupRuleId.NotFound"),

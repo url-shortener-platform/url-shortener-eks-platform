@@ -8,6 +8,10 @@ Slack 요청 하나로 요청자의 공인 IP에서 bastion SSH(tcp 22)를 정�
 | `access_rules.py` | 아래 둘이 같이 씀 | 확인 코드 계산, 공인 /32 판정, 규칙을 남겨도 되는지 판정(fail-closed), 계정 잠금 판정 |
 | `grant.py` | AWS Lambda(6-2b에서 배포) | 부여 함수. 아래 순서로 만든다 |
 | `bastion_timer.py` | bastion, root, 1분마다(6-2b) | 근거가 다 맞는 규칙만 남기고 나머지를 지운다. 살아 있는 규칙이 없는 요청 계정은 세션을 끊고 잠근다 |
+| `db_access.py` | AWS Lambda 셋, VPC 안(6-2e) | 요청 번호의 DB 계정 `op_<8자리>`를 만들고(create), 기본·복제본 세션까지 닫고(revoke), 점검한다(sweep) |
+| `pgwire.py` | 위 함수 | 표준 라이브러리만 쓰는 PostgreSQL 최소 클라이언트(TLS verify-full·X.509 엄격 검사, 평문 비밀번호 = IAM 토큰, 단순 질의. 두 문장 이상 응답은 탐지해 오류, 시간 초과·끊김이면 연결을 버림) |
+| `sql/first-time.sql`, `sql/admin-log.sql` | prod RDS 기본, master가 한 번 | 관리 계정 `ops_access_admin`, 세션 종료 함수 둘, 관리 계정 DDL 기록 |
+| `rds-ca-ap-northeast-2.pem` | 위 함수 | RDS 지역 CA 묶음(공개 인증서 3개, sha256 `913fb5b8…b229`, 12-19). verify-full의 유일한 신뢰 근거 |
 
 ## 부여 함수 순서
 
@@ -26,6 +30,14 @@ Slack 요청 하나로 요청자의 공인 IP에서 bastion SSH(tcp 22)를 정�
 실패 뒤에도 회수 예약은 지우지 않는다(규칙 삭제 실패·조회 지연으로 규칙이 남았을 때의 뒷받침). 5에서 예외가 나면 같은 요청 번호 태그의 규칙을 찾아 지운다.
 
 결과 `outcome`: `granted`, `refused`(아무것도 만들지 않음), `failed`(`rule_left`: `false`·`true`·`"unknown"`). 결과는 공개 러너 로그에 보일 수 있어 오류는 코드만 싣는다. 자세한 문구는 IPv4를 `<ip>`로 가려 CloudWatch에만 남긴다(AWS 오류 문구에는 IP·계정 ID·역할 ARN이 들어갈 수 있음).
+
+DB 계정(6-2e) 단계는 7 뒤에 붙는다. 8. DB 회수 1회 예약 `ops-access-db-<rid>`(같은 그룹, 대상은 DB 회수 함수, 입력 `{"rid"}`)을 먼저 만든다.
+9. DB 생성 함수를 동기로 한 번 부른다(다시 부르지 않음, 읽기 50초 = 함수 30초 + 콜드 스타트 10초 + 여유).
+`created`이고 이름·만료가 맞을 때만 `granted`다. 그 밖이면(호출 오류·`failed`·`refused`·어긋남) 규칙을 먼저 지우고
+DB 회수 함수를 비동기로 부른다(`step: "db"`, `db_revoke`: `requested`·`failed`). 읽기 제한이 생성 함수보다 길어서,
+회수 요청은 생성 함수가 끝났거나 시간 제한으로 끊긴 뒤에 돈다(끊기면 커밋 전 트랜잭션은 되돌려짐).
+남은 시간이 110초(DB 단계 앞)·90초(생성 바로 앞) 밖이면 DB를 건드리지 않고 규칙을 지운다(`db_time`). 실패 경로까지 덮는 값이다.
+결과의 `db_schedule`·`db_user`는 만든(만들려 한) 뒤에만 싣는다. 함수 시간 제한은 180초다(access-apply 읽기 210초).
 
 ## 회수가 서로 기대지 않는 세 경로(결정 3 수정)
 
@@ -63,6 +75,32 @@ IAM은 SG까지만 묶고 포트·CIDR은 묶지 못한다(EC2 서비스 권한 
 
 잠글 때는 키 파일부터 지운다. 잠긴 계정은 규칙이 다시 보여도 열지 않는다(다시 요청). 비상 유닛도 `op-*` 키 파일을 모두 지운다. 계정을 못 만들면 들어갈 수 없을 뿐이다(fail-closed, 종료 코드 3).
 
+## DB 계정(6-2e, 12-19 확정안: 사이트 65 `#s6p-t2e`)
+
+요청자는 bastion 터널로 RDS **읽기 복제본**에 `op_<8자리>`(요청 번호 `op-<8자리>`와 짝)로 로그인한다. 비밀번호는 없고 IAM 토큰(15분)을 쓴다
+(토큰은 6-2e-2에서 bastion이 준다). 계정은 VPC 안 DB 전용 함수가 관리 계정 `ops_access_admin`(IAM 로그인 전용)으로 만들고 닫는다.
+
+| 함수 | 부르는 쪽(IAM으로 묶음) | 하는 일 |
+|---|---|---|
+| `…-access-db-create` | 부여 함수만(동기) | 한 트랜잭션: `CREATE ROLE op_x LOGIN CONNECTION LIMIT 3 VALID UNTIL <만료>`, `GRANT pg_read_all_data`·`rds_iam`, 역할 기본값(읽기 전용, `statement_timeout` 5분, `idle_session_timeout` 15분, `idle_in_transaction_session_timeout` 5분). 다시 읽어 속성·소속(받은 역할을 남에게 건넬 수 없음 포함)·기본값·관리 계정 소속(ADMIN만)·객체 생성 권한 없음을 대조. 복제본에 보이는지 10초 기다림(`replica_ready`) |
+| `…-access-db-revoke` | 부여 함수(되돌리기)·DB 회수 예약·ops-sweep(비동기 재시도 2회 → 실패 큐) | NOLOGIN → 기본 세션 종료 → 복제본이 NOLOGIN을 볼 때까지(20초) → 복제본 세션 종료 → 기본 한 번 더 → DROP → 복제본에서 사라질 때까지 → 양쪽 고아 세션 종료 → 양쪽 역할·세션 0 확인. 하나라도 어긋나면 예외(재시도·실패 큐·알람). 역할이 없어도 고아 종료·확인은 한다 |
+| `…-access-db-sweep` | ops-sweep만(동기) | 역할 목록(`op_` 이름이거나 관리 계정이 만든 모든 역할, 속성 포함. `op_<8자리>`·관리 대상·특수 속성 없음만 `expected`), `op_%`·`pg_read_all_data`·`rds_iam`의 소속 전부(관리 계정의 ADMIN(INHERIT·SET 없이)과 `op_<8자리>`가 ADMIN 없이 받은 두 역할만 `expected`), 양쪽 고아 세션 종료 |
+
+- 함수를 셋으로 나눈 까닭: IAM은 입력값을 묶지 못한다. 하나로 두면 점검을 부르는 ops-sweep이 승인 없이 계정을 만들 수 있다.
+- 관리 계정은 자기가 만든 `op_` 역할을 자기에게 건네 전체를 읽을 수 있다(R1 ③l, 리허설 ③m 재현). 막을 수 없으므로 자격 위치가 경계이고, sweep 함수와 ops-sweep 대조로 찾는다.
+  자격 위치: 명시 정책으로 `rds-db:connect`(관리 계정)를 가진 것은 VPC 안 함수 역할뿐이다. 계정 관리자처럼 `*` 권한을 가진 주체는 예외다(사람 계정, 이 설계의 신뢰 범위 안).
+  관리 계정 문장은 한 질의에 한 문장이라 로그에 한 줄씩 남는다(`sql/admin-log.sql`의 역할별 `log_statement=ddl`은 R2에서 rds_superuser로 되는지 본다).
+- 관리 계정 세션은 `search_path = pg_catalog, pg_temp`로 시작한다. public에 CREATE를 가진 역할이 심은 함수·연산자가 관리 계정 권한으로 돌지 않게(리허설 ②l).
+  종료 함수 둘도 같은 경로에 이름을 `pg_catalog.`로 한정한다. 경로에 pg_temp가 없으면 표 이름은 호출자의 임시 표에서 먼저 찾아, 관리 계정이 master 권한으로 앱 세션을 끊을 수 있었다(리허설 ③r·③s, 6-2e 검토에서 찾고 재현 후 막음).
+- `end_orphan_sessions`는 `op_`가 아닌 지워진 역할의 세션도 끊는다(의도: 지워진 역할의 세션이 살아 있을 까닭이 없다). 점검에서도 승인 없이 돈다.
+- 관리 계정 동시 접속 한도 10(서버마다). 함수 하나는 기본·복제본에 하나씩 연다. 만료가 겹쳐도 헛 "too many connections"가 나지 않게. 그래도 나면 비동기 재시도가 받는다.
+- `pg_read_all_data`는 시스템 카탈로그도 읽는다. 로컬 PG17에서 `op_` 계정이 `pg_authid`의 비밀번호 해시를 읽었다(리허설 ⑨a). RDS도 그런지 R2에서 본다.
+- 함수는 AWS 끝점이 필요 없다(토큰 서명은 로컬, 로그는 Lambda 서비스). SG 출구는 RDS 5432뿐이고 RDS SG 입구는 핵심 root `rds.tf`의 고정 규칙이다.
+- 결과·로그에 토큰·주소를 넣지 않는다(오류는 코드, 자세한 문구는 IP 모양을 가려 `/ops/access/db` 로그에만). 로그 그룹은 상시 root에 있다.
+- 실패 큐 `…-access-db-dlq`: revoke 비동기 실패 대상 + DB 회수 예약의 실패 큐. 새 메시지마다 알람. ops-sweep이 비운다(6-2e-3).
+
+처음 한 번(사용자, AWS 켤 때): master로 `sql/first-time.sql`, 이어서 `sql/admin-log.sql`(R2에서 확인). 그다음 핵심 root apply.
+
 ## 승인 관문 `access-apply.yml`(6-2c)
 
 비공개 ops-exec가 ops-gate App으로 부른다. 입력은 요청 번호·확인 코드(run 이름)·별칭·시간·not_after·IP 버전뿐이다(IP 없음). 환경 `access-apply` 승인 뒤 호출 역할을 맡아 함수를 **한 번** 부른다(`AWS_MAX_ATTEMPTS=1`, `--cli-read-timeout 150`). CLI가 다시 부르면 두 번째 호출은 `refused`(요청 번호 사용됨)지만 첫 호출은 `granted`일 수 있기 때문이다. 다시 실행·정지 표시(`OPS_EXEC_STOP`≠0)·not_after 지남이면 호출 0회. 결과 줄에는 outcome·단계·만료·규칙 id·키 지문만 쓰고 IPv4 모양은 다시 가린다. `granted`가 아니면 job이 실패한다. 저장소 변수: `ACCESS_APPLY_ROLE_ARN`(핵심 root 출력), `ACCESS_GRANT_FUNCTION`(비우면 `urlshortener-access-grant`).
@@ -77,7 +115,8 @@ IAM은 SG까지만 묶고 포트·CIDR은 묶지 못한다(EC2 서비스 권한 
 ## 시험
 
 ```bash
-python3 -m unittest discover -s ops/access/tests
+python3 -B -m unittest discover -s ops/access/tests
+bash ops/access/tests/db_rehearsal.sh   # 6-2e: PG17 기본+복제본 컨테이너(docker), CI db-rehearsal 작업
 ```
 
 boto3와 aws CLI는 부르지 않는다. 가짜 클라이언트로 호출 모양과 오류 코드 처리까지 본다. Python 3.9 호환(bastion Amazon Linux 2023 기본 python3).
@@ -87,7 +126,8 @@ boto3와 aws CLI는 부르지 않는다. 가짜 클라이언트로 호출 모양
 cd terraform/modules/access && terraform init -backend=false && terraform test
 ```
 
-실물에서 확인할 것(3.5 리허설):
+실물에서 확인할 것(3.5 리허설, 6-2e는 R2):
+- 6-2e: rds_superuser가 `first-time.sql`·`admin-log.sql`을 실행하는지, 관리 계정·`op_` 계정 IAM 로그인(기본·복제본), IAM 로그인에도 VALID UNTIL이 듣는지, 복제 지연, 종료 함수가 RDS에서 도는지, RDS에 `pg_read_all_data`를 가진 기본 역할(ops-sweep 허용 목록), 스케줄러 → Lambda 비동기 호출과 실패 대상, VPC Lambda ENI가 핵심 root destroy를 늦추는지
 - EC2 범용 대상 1회 예약이 실제로 규칙을 지우는지(Input 키 대소문자 포함)
 - ingress 인자 없는 bastion SG에 규칙이 있어도 terraform plan 변경이 0인지
 - 타이머가 만든 계정(비밀번호 `!!`, 만료일 미래)으로 공개키 SSH 터널이 열리는지(UsePAM), 잠금 뒤 바로 끊기는지

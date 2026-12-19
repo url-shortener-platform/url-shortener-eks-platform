@@ -3,6 +3,8 @@
 # - access(ops-access.yml): IP·공개키 등록(승인 전 자동, 확인 코드에 버전·해시·지문이 들어가 승인 뒤 바뀌면 부여 거절),
 #   부여 결과 확인(규칙 조회), 접속 정보 읽기(endpoint.tf, 비밀 아님, 6-2c-3: 등록 전 bastion 켜짐 확인·접속 안내).
 # - sweep(ops-sweep.yml): 승인 기록 대조로 근거 없는 규칙 회수(fail-closed), 회수 실패 큐 비우기, 오래된 표지·키 정리.
+#   6-2e: DB 점검 함수(op_ 역할·이상 소속 목록, 고아 세션 종료)와 DB 회수 함수 부르기, DB 회수 실패 큐 비우기.
+#   DB 생성 함수는 부르지 못한다(승인 없이 계정을 만들 수 없게).
 # 둘 다 규칙 추가·예약 만들기·등록 값(SSM) 읽기는 못 한다. 단, 규칙 조회(DescribeSecurityGroupRules, 자원 단위 권한 없음)로
 # 부여 규칙의 CIDR(요청자 IP)은 보인다. 그래서 ops-exec 코드는 규칙 id·태그만 쓰고 CIDR을 기록·출력하지 않는다.
 # 이 두 workflow에는 workflow_call을 두지 않는다: 다른 workflow가 같은 job_workflow_ref로 이 역할을 얻지 못하게.
@@ -113,6 +115,18 @@ resource "aws_iam_role_policy" "ops_exec_sweep" {
           "${local.param_arn}/ops/access/used/*",
           "${local.param_arn}/ops/access/key/*",
         ]
+      },
+      {
+        Sid      = "DbSweepAndRevoke"
+        Effect   = "Allow"
+        Action   = "lambda:InvokeFunction"
+        Resource = [local.db_function_arns["sweep"], local.db_function_arns["revoke"]]
+      },
+      {
+        Sid      = "DrainDbDlq"
+        Effect   = "Allow"
+        Action   = ["sqs:GetQueueUrl", "sqs:ReceiveMessage", "sqs:DeleteMessage"]
+        Resource = aws_sqs_queue.db_dlq.arn
       },
     ], local.guard_statements)
   })

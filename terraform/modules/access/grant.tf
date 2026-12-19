@@ -118,6 +118,13 @@ resource "aws_iam_role_policy" "grant" {
         Resource  = aws_iam_role.schedule.arn
         Condition = { StringEquals = { "iam:PassedToService" = "scheduler.amazonaws.com" } }
       },
+      {
+        # 6-2e: DB 계정 만들기(동기)와 되돌리기(비동기). sweep 함수는 부르지 못한다.
+        Sid      = "CallDbCreateAndRevoke"
+        Effect   = "Allow"
+        Action   = "lambda:InvokeFunction"
+        Resource = [local.db_function_arns["create"], local.db_function_arns["revoke"]]
+      },
     ], local.guard_statements)
   })
 }
@@ -130,7 +137,7 @@ resource "aws_lambda_function" "grant" {
   runtime          = "python3.13"
   architectures    = ["arm64"]
   memory_size      = 256
-  timeout          = 120 # grant.py의 남은 시간 하한(60·45초)과 맞춘 값. 줄이면 함수 쪽 상수도 같이 본다.
+  timeout          = 180 # grant.py의 남은 시간 하한(60·45·DB 60초)과 맞춘 값. 줄이면 함수 쪽 상수와 access-apply의 읽기 시간도 같이 본다.
   filename         = data.archive_file.grant.output_path
   source_code_hash = data.archive_file.grant.output_base64sha256
 
@@ -145,6 +152,10 @@ resource "aws_lambda_function" "grant" {
       ACCESS_SCHEDULE_GROUP    = aws_scheduler_schedule_group.access.name
       ACCESS_SCHEDULE_ROLE_ARN = aws_iam_role.schedule.arn
       ACCESS_SCHEDULE_DLQ_ARN  = aws_sqs_queue.revoke_dlq.arn
+
+      ACCESS_DB_CREATE_FUNCTION_ARN = local.db_function_arns["create"]
+      ACCESS_DB_REVOKE_FUNCTION_ARN = local.db_function_arns["revoke"]
+      ACCESS_DB_DLQ_ARN             = aws_sqs_queue.db_dlq.arn
     }
   }
 

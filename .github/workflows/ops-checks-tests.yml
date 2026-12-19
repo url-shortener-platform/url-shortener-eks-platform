@@ -1,7 +1,7 @@
 name: ops 검사 코드 시험
 
 # 카탈로그·검사 코드(ops/)·접근 부여 코드(ops/access/)·접근 모듈(terraform/modules/access)과 값 검증 모듈을 바꾸는 PR에서
-# 그 코드 자체를 시험한다(비밀값 없음, AWS 접속 없음).
+# 그 코드 자체를 시험한다(비밀값 없음, AWS 접속 없음). 접근 DB 계정 코드는 PG17 컨테이너 리허설도 돈다(db-rehearsal).
 on:
   pull_request:
     paths:
@@ -65,3 +65,23 @@ jobs:
         run: |
           (cd terraform/dns && terraform init -backend=false -input=false && terraform validate && terraform test)
           (cd terraform/dns/zone && terraform init -backend=false -input=false && terraform validate)
+
+  # 접근 DB 계정(6-2e): 처음 한 번 SQL과 DB 전용 함수 코드를 1회용 PostgreSQL 17 기본 + 스트리밍 복제본에 그대로 돌린다
+  # (TLS verify-full, 권한 경계, 가로채기, 양쪽 세션 종료, 고아 세션, 복제본 멈춤 fail-closed). 비밀값·AWS 접속 없음. 이미지는 digest 고정.
+  # Python은 Lambda 런타임과 같은 3.13(기본 TLS 검사가 더 엄격하다)으로 단위 시험도 한 번 더 돌린다.
+  db-rehearsal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: 접근 코드 단위 시험(Python 3.13)
+        run: python3 -m unittest discover -s ops/access/tests -v
+      - name: DB 리허설(로컬 PG17 컨테이너, Python 3.13)
+        run: bash ops/access/tests/db_rehearsal.sh

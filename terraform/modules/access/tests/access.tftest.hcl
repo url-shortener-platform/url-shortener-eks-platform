@@ -39,6 +39,31 @@ mock_provider "aws" {
   }
 }
 
+# DB 함수 로그 그룹(6-2e)은 부여 함수 로그 그룹과 다른 ARN으로 둔다(정책이 제 그룹만 가리키는지 구별).
+override_data {
+  target = data.aws_cloudwatch_log_group.db
+  values = {
+    arn  = "arn:aws:logs:ap-northeast-2:123456789012:log-group:/ops/access/db"
+    name = "/ops/access/db"
+  }
+}
+
+override_resource {
+  target = aws_sqs_queue.db_dlq
+  values = {
+    arn  = "arn:aws:sqs:ap-northeast-2:123456789012:urlshortener-access-db-dlq"
+    url  = "https://sqs.ap-northeast-2.amazonaws.com/123456789012/urlshortener-access-db-dlq"
+    name = "urlshortener-access-db-dlq"
+  }
+}
+
+override_resource {
+  target = aws_security_group.db_fn
+  values = {
+    id = "sg-0dbfn00000000000"
+  }
+}
+
 # 예약 역할 ARN만 따로 둔다: PassRole이 이 역할 하나만 가리키는지 시험에서 구별하려고.
 # (run 안에 두면 앞 run에서 만든 상태가 이어져 적용되지 않는다.)
 override_resource {
@@ -63,6 +88,16 @@ variables {
   ops_exec_repository   = "example-org/example-exec"
   ops_exec_repo_path    = "example-org@111/example-exec@333"
   ops_exec_repo_id      = "333"
+  db_subnet_ids         = ["subnet-0a", "subnet-0b"]
+  db_hosts = {
+    primary = "primary.test.ap-northeast-2.rds.amazonaws.com"
+    replica = "replica.test.ap-northeast-2.rds.amazonaws.com"
+  }
+  db_resource_ids = {
+    primary = "db-PRIMARY0TEST"
+    replica = "db-REPLICA0TEST"
+  }
+  db_name = "urldb"
 }
 
 run "bastion_is_off_by_default_and_function_is_wired" {
@@ -72,11 +107,11 @@ run "bastion_is_off_by_default_and_function_is_wired" {
   }
   assert {
     condition = (
-      aws_lambda_function.grant.timeout == 120 &&
+      aws_lambda_function.grant.timeout == 180 &&
       aws_lambda_function.grant.handler == "grant.handler" &&
       aws_lambda_function.grant.runtime == "python3.13"
     )
-    error_message = "부여 함수는 grant.handler, python3.13, 시간 제한 120초여야 합니다(grant.py 남은 시간 하한과 맞춤)."
+    error_message = "부여 함수는 grant.handler, python3.13, 시간 제한 180초여야 합니다(grant.py 남은 시간 하한과 맞춤)."
   }
   assert {
     condition     = aws_lambda_function.grant.logging_config[0].log_group == "/ops/access/grant"
@@ -88,8 +123,12 @@ run "bastion_is_off_by_default_and_function_is_wired" {
       ACCESS_SCHEDULE_GROUP    = "ops-access"
       ACCESS_SCHEDULE_ROLE_ARN = "arn:aws:iam::123456789012:role/urlshortener-access-revoke-schedule"
       ACCESS_SCHEDULE_DLQ_ARN  = "arn:aws:sqs:ap-northeast-2:123456789012:urlshortener-access-revoke-dlq"
+
+      ACCESS_DB_CREATE_FUNCTION_ARN = "arn:aws:lambda:ap-northeast-2:123456789012:function:urlshortener-access-db-create"
+      ACCESS_DB_REVOKE_FUNCTION_ARN = "arn:aws:lambda:ap-northeast-2:123456789012:function:urlshortener-access-db-revoke"
+      ACCESS_DB_DLQ_ARN             = "arn:aws:sqs:ap-northeast-2:123456789012:urlshortener-access-db-dlq"
     })
-    error_message = "부여 함수 환경 변수 네 개가 bastion SG·예약 그룹·예약 역할·실패 큐를 가리켜야 합니다."
+    error_message = "부여 함수 환경 변수 일곱 개가 bastion SG·예약 그룹·예약 역할·실패 큐·DB 생성·DB 회수 함수·DB 실패 큐를 가리켜야 합니다."
   }
   assert {
     condition = (
@@ -239,6 +278,12 @@ run "role_policies_match_exactly" {
         Condition = { StringEquals = { "iam:PassedToService" = "scheduler.amazonaws.com" } }
       },
       {
+        Sid      = "CallDbCreateAndRevoke"
+        Effect   = "Allow"
+        Action   = "lambda:InvokeFunction"
+        Resource = ["arn:aws:lambda:ap-northeast-2:123456789012:function:urlshortener-access-db-create", "arn:aws:lambda:ap-northeast-2:123456789012:function:urlshortener-access-db-revoke"]
+      },
+      {
         Sid      = "NoRuleEditsAfterCreate"
         Effect   = "Deny"
         Action   = ["ec2:ModifySecurityGroupRules", "ec2:UpdateSecurityGroupRuleDescriptionsIngress", "ec2:UpdateSecurityGroupRuleDescriptionsEgress", "ec2:DeleteTags"]
@@ -268,8 +313,20 @@ run "role_policies_match_exactly" {
         Action   = "sqs:SendMessage"
         Resource = "arn:aws:sqs:ap-northeast-2:123456789012:urlshortener-access-revoke-dlq"
       },
-    ], slice(jsondecode(aws_iam_role_policy.grant.policy).Statement, 10, 12))
-    error_message = "예약 역할 정책은 bastion SG 규칙 삭제, 실패 큐 보내기, 공통 거부뿐이어야 합니다."
+      {
+        Sid      = "InvokeDbRevoke"
+        Effect   = "Allow"
+        Action   = "lambda:InvokeFunction"
+        Resource = "arn:aws:lambda:ap-northeast-2:123456789012:function:urlshortener-access-db-revoke"
+      },
+      {
+        Sid      = "SendFailedDbRevokeToDbDlq"
+        Effect   = "Allow"
+        Action   = "sqs:SendMessage"
+        Resource = "arn:aws:sqs:ap-northeast-2:123456789012:urlshortener-access-db-dlq"
+      },
+    ], slice(jsondecode(aws_iam_role_policy.grant.policy).Statement, 11, 13))
+    error_message = "예약 역할 정책은 bastion SG 규칙 삭제, 실패 큐 보내기, DB 회수 함수 부르기·DB 실패 큐 보내기, 공통 거부뿐이어야 합니다."
   }
   assert {
     condition = jsondecode(aws_iam_role_policy.bastion.policy).Statement == concat([
@@ -291,7 +348,7 @@ run "role_policies_match_exactly" {
         Action   = "ssm:GetParameter"
         Resource = "arn:aws:ssm:ap-northeast-2:123456789012:parameter/ops/access/key/*"
       },
-    ], slice(jsondecode(aws_iam_role_policy.grant.policy).Statement, 10, 12))
+    ], slice(jsondecode(aws_iam_role_policy.grant.policy).Statement, 11, 13))
     error_message = "bastion 역할 정책은 규칙 조회, 자기 SG 규칙 삭제, 요청 번호별 공개키 읽기, 공통 거부뿐이어야 합니다(IP 등록 값 읽기 없음)."
   }
 }
@@ -320,7 +377,7 @@ run "schedule_and_bastion_roles_only_revoke_own_sg" {
       for p in [aws_iam_role_policy.schedule.policy, aws_iam_role_policy.bastion.policy] :
       alltrue([
         for s in jsondecode(p).Statement :
-        contains(["ec2:RevokeSecurityGroupIngress", "ec2:DescribeSecurityGroupRules", "sqs:SendMessage", "ssm:GetParameter"], s.Action)
+        contains(["ec2:RevokeSecurityGroupIngress", "ec2:DescribeSecurityGroupRules", "sqs:SendMessage", "ssm:GetParameter", "lambda:InvokeFunction"], s.Action)
         if s.Effect == "Allow"
       ])
     ])
@@ -486,7 +543,7 @@ run "ops_exec_roles_are_pinned_to_one_workflow_each" {
         Action   = "ssm:GetParameter"
         Resource = "arn:aws:ssm:ap-northeast-2:123456789012:parameter/ops/access/endpoint"
       },
-    ], slice(jsondecode(aws_iam_role_policy.grant.policy).Statement, 10, 12))
+    ], slice(jsondecode(aws_iam_role_policy.grant.policy).Statement, 11, 13))
     error_message = "ops-exec access 역할은 IP·공개키 등록, 규칙 조회, 접속 정보 읽기뿐이어야 합니다(규칙 추가·IP 읽기 없음)."
   }
   assert {
@@ -528,8 +585,130 @@ run "ops_exec_roles_are_pinned_to_one_workflow_each" {
           "arn:aws:ssm:ap-northeast-2:123456789012:parameter/ops/access/key/*",
         ]
       },
-    ], slice(jsondecode(aws_iam_role_policy.grant.policy).Statement, 10, 12))
-    error_message = "ops-exec sweep 역할은 규칙 조회·bastion SG 규칙 삭제·실패 큐 비우기·표지와 키 정리뿐이어야 합니다."
+      {
+        Sid      = "DbSweepAndRevoke"
+        Effect   = "Allow"
+        Action   = "lambda:InvokeFunction"
+        Resource = ["arn:aws:lambda:ap-northeast-2:123456789012:function:urlshortener-access-db-sweep", "arn:aws:lambda:ap-northeast-2:123456789012:function:urlshortener-access-db-revoke"]
+      },
+      {
+        Sid      = "DrainDbDlq"
+        Effect   = "Allow"
+        Action   = ["sqs:GetQueueUrl", "sqs:ReceiveMessage", "sqs:DeleteMessage"]
+        Resource = "arn:aws:sqs:ap-northeast-2:123456789012:urlshortener-access-db-dlq"
+      },
+    ], slice(jsondecode(aws_iam_role_policy.grant.policy).Statement, 11, 13))
+    error_message = "ops-exec sweep 역할은 규칙 조회·bastion SG 규칙 삭제·실패 큐 비우기·표지와 키 정리·DB 점검과 회수·DB 실패 큐 비우기뿐이어야 합니다."
+  }
+}
+
+run "db_functions_are_wired_inside_the_vpc" {
+  assert {
+    condition = alltrue([
+      for k, want in {
+        create = ["db_access.create_handler", 30]
+        revoke = ["db_access.revoke_handler", 120]
+        sweep  = ["db_access.sweep_handler", 60]
+      } :
+      aws_lambda_function.db[k].function_name == "urlshortener-access-db-${k}" &&
+      aws_lambda_function.db[k].handler == want[0] &&
+      aws_lambda_function.db[k].timeout == want[1] &&
+      aws_lambda_function.db[k].runtime == "python3.13" &&
+      aws_lambda_function.db[k].vpc_config[0].subnet_ids == toset(["subnet-0a", "subnet-0b"]) &&
+      aws_lambda_function.db[k].vpc_config[0].security_group_ids == toset(["sg-0dbfn00000000000"]) &&
+      aws_lambda_function.db[k].logging_config[0].log_group == "/ops/access/db" &&
+      aws_lambda_function.db[k].environment[0].variables == tomap({
+        ACCESS_DB_PRIMARY_HOST = "primary.test.ap-northeast-2.rds.amazonaws.com"
+        ACCESS_DB_REPLICA_HOST = "replica.test.ap-northeast-2.rds.amazonaws.com"
+        ACCESS_DB_NAME         = "urldb"
+        ACCESS_DB_ADMIN_USER   = "ops_access_admin"
+      })
+    ])
+    error_message = "DB 함수 셋은 같은 코드의 handler 셋, VPC 사설 서브넷·전용 SG, 로그 /ops/access/db, 기본·복제본 주소와 관리 계정 이름만 가져야 합니다."
+  }
+  assert {
+    condition = (
+      aws_lambda_function_event_invoke_config.db_revoke.maximum_retry_attempts == 2 &&
+      aws_lambda_function_event_invoke_config.db_revoke.destination_config[0].on_failure[0].destination == "arn:aws:sqs:ap-northeast-2:123456789012:urlshortener-access-db-dlq" &&
+      alltrue([for k in ["create", "sweep"] : aws_lambda_function_event_invoke_config.db_sync_only[k].maximum_retry_attempts == 0])
+    )
+    error_message = "DB 회수는 비동기 재시도 2회 뒤 DB 실패 큐로, 생성·점검은 비동기 재시도 0회여야 합니다."
+  }
+  assert {
+    condition = (
+      aws_cloudwatch_metric_alarm.db_revoke_failed.dimensions["QueueName"] == "urlshortener-access-db-dlq" &&
+      aws_cloudwatch_metric_alarm.db_revoke_failed.metric_name == "NumberOfMessagesSent" &&
+      aws_cloudwatch_metric_alarm.db_revoke_failed.threshold == 0 &&
+      aws_cloudwatch_metric_alarm.db_revoke_failed.datapoints_to_alarm == 1
+    )
+    error_message = "DB 회수 실패 알람은 DB 실패 큐에 새 메시지가 들어올 때마다 울려야 합니다."
+  }
+  assert {
+    condition = (
+      aws_vpc_security_group_egress_rule.db_fn_rds.security_group_id == "sg-0dbfn00000000000" &&
+      aws_vpc_security_group_egress_rule.db_fn_rds.referenced_security_group_id == "sg-0rds000000000000" &&
+      aws_vpc_security_group_egress_rule.db_fn_rds.from_port == 5432 &&
+      aws_vpc_security_group_egress_rule.db_fn_rds.to_port == 5432 &&
+      output.db_function_security_group_id == "sg-0dbfn00000000000"
+    )
+    error_message = "DB 함수 SG의 출구는 RDS SG 5432뿐이어야 합니다(AWS 끝점 불필요)."
+  }
+}
+
+run "db_role_logs_in_as_admin_only" {
+  assert {
+    condition = jsondecode(aws_iam_role_policy.db.policy).Statement == [
+      {
+        Sid      = "WriteOwnLogs"
+        Effect   = "Allow"
+        Action   = ["logs:CreateLogStream", "logs:PutLogEvents"]
+        Resource = "arn:aws:logs:ap-northeast-2:123456789012:log-group:/ops/access/db:*"
+      },
+      {
+        Sid    = "ConnectAsDbAdminOnly"
+        Effect = "Allow"
+        Action = "rds-db:connect"
+        Resource = [
+          "arn:aws:rds-db:ap-northeast-2:123456789012:dbuser:db-PRIMARY0TEST/ops_access_admin",
+          "arn:aws:rds-db:ap-northeast-2:123456789012:dbuser:db-REPLICA0TEST/ops_access_admin",
+        ]
+      },
+      {
+        Sid      = "LambdaVpcNetworkInterfaces"
+        Effect   = "Allow"
+        Action   = ["ec2:CreateNetworkInterface", "ec2:DescribeNetworkInterfaces", "ec2:DescribeSubnets", "ec2:DeleteNetworkInterface", "ec2:AssignPrivateIpAddresses", "ec2:UnassignPrivateIpAddresses"]
+        Resource = "*"
+      },
+      {
+        Sid      = "SendFailedDbRevokeToDlq"
+        Effect   = "Allow"
+        Action   = "sqs:SendMessage"
+        Resource = "arn:aws:sqs:ap-northeast-2:123456789012:urlshortener-access-db-dlq"
+      },
+    ]
+    error_message = "DB 함수 역할은 제 로그, 관리 계정 하나로 기본·복제본 IAM 로그인, VPC ENI, DB 실패 큐뿐이어야 합니다(op_ 계정 로그인 없음)."
+  }
+}
+
+run "db_functions_callers_are_split" {
+  assert {
+    condition = (
+      # 생성 함수를 부를 수 있는 것은 부여 함수 역할뿐이다(ops-exec·예약·access-apply는 못 부름).
+      length([for p in [aws_iam_role_policy.schedule.policy, aws_iam_role_policy.ops_exec_access.policy, aws_iam_role_policy.ops_exec_sweep.policy, aws_iam_role_policy.apply.policy, aws_iam_role_policy.bastion.policy] :
+      p if strcontains(p, "urlshortener-access-db-create")]) == 0 &&
+      strcontains(aws_iam_role_policy.grant.policy, "function:urlshortener-access-db-create") &&
+      # 점검 함수는 ops-exec sweep 역할만.
+      length([for p in [aws_iam_role_policy.grant.policy, aws_iam_role_policy.schedule.policy, aws_iam_role_policy.ops_exec_access.policy, aws_iam_role_policy.apply.policy, aws_iam_role_policy.bastion.policy] :
+      p if strcontains(p, "urlshortener-access-db-sweep")]) == 0 &&
+      # ops-exec access 역할과 bastion 역할은 DB 함수를 하나도 못 부른다.
+      !strcontains(aws_iam_role_policy.ops_exec_access.policy, "lambda:InvokeFunction") &&
+      !strcontains(aws_iam_role_policy.bastion.policy, "lambda:InvokeFunction")
+    )
+    error_message = "DB 함수를 부르는 쪽이 나뉘어 있어야 합니다: 생성=부여 함수만, 점검=ops-sweep만, 회수=부여 함수·예약·ops-sweep."
+  }
+  assert {
+    condition     = output.db_function_names == { create = "urlshortener-access-db-create", revoke = "urlshortener-access-db-revoke", sweep = "urlshortener-access-db-sweep" }
+    error_message = "DB 함수 이름 출력이 ops-exec가 쓸 이름과 같아야 합니다."
   }
 }
 
@@ -539,6 +718,12 @@ run "rejects_bad_inputs" {
     account_id            = "12345"
     rds_hosts             = []
     bastion_instance_type = "t3.micro"
+    db_subnet_ids         = ["sg-0a"]
+    db_hosts              = { primary = "same.example", replica = "same.example" }
+    db_resource_ids       = { primary = "db-ok", replica = "arn:aws:rds:x" }
+    db_name               = "UrlDb"
+    db_admin_user         = "op_admin"
   }
-  expect_failures = [var.account_id, var.rds_hosts, var.bastion_instance_type]
+  expect_failures = [var.account_id, var.rds_hosts, var.bastion_instance_type, var.db_subnet_ids, var.db_hosts,
+  var.db_resource_ids, var.db_name, var.db_admin_user]
 }

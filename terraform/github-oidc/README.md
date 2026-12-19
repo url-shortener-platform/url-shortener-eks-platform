@@ -45,4 +45,4 @@ AWS STS는 2026-01부터 GitHub 클레임(`job_workflow_ref`·`repository_id`·`
 ## 핵심 root와의 관계
 
 핵심 root(`../github_actions.tf`)에 있던 공급자는 여기로 옮겼다. 핵심 root는 `removed { destroy = false }`로 state에서만 놓아준다.
-**핵심 root를 apply하기 전에 이 root를 먼저 apply한다**(ECR push 역할이 이 공급자를 믿는다. 접근 부여 함수 로그 그룹 `/ops/access/grant`도 여기 있어, 없으면 핵심 plan이 멈춘다). 정리(destroy) 때 이 root는 남긴다(공급자·역할은 요금 없음).
+**핵심 root를 apply하기 전에 이 root를 먼저 apply한다**(ECR push 역할이 이 공급자를 믿는다. 접근 부여 함수 로그 그룹 `/ops/access/grant`와 DB 전용 함수 로그 그룹 `/ops/access/db`(6-2e)도 여기 있어, 없으면 핵심 plan이 멈춘다). 정리(destroy) 때 이 root는 남긴다(공급자·역할은 요금 없음).
