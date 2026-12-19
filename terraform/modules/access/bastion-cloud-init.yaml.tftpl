@@ -16,12 +16,20 @@ write_files:
     permissions: "0644"
     content: |
       ${indent(6, timer_py)}
+  # 6-2e-2: the request accounts' login shell. sshd runs the forced command through it; it prints only the caller's own DB token.
+  - path: /opt/ops-access/db_token.py
+    owner: root:root
+    permissions: "0755"
+    content: |
+      ${indent(6, token_py)}
   - path: /etc/ops-access/config.json
     owner: root:root
     permissions: "0644"
     content: '${timer_config}'
   # Loaded before 50-redhat.conf, so these values win (sshd keeps the first value).
-  # Only the ops-access group may log in. No shell, no TTY, local forwarding to RDS 5432 only.
+  # Only the ops-access group may log in. No TTY, local forwarding to the RDS read replica 5432 only (not the primary).
+  # Every session runs the forced command through the account's login shell (db_token.py): it prints the caller's
+  # own 15-minute IAM token and refuses any other command. Only the ed25519 host key is offered (published to SSM).
   - path: /etc/ssh/sshd_config.d/10-ops-access.conf
     owner: root:root
     permissions: "0600"
@@ -33,7 +41,8 @@ write_files:
       AuthorizedKeysCommand none
       AllowGroups ops-access
       PermitTTY no
-      ForceCommand /usr/sbin/nologin
+      ForceCommand ${forced_command}
+      HostKey /etc/ssh/ssh_host_ed25519_key
       AllowTcpForwarding local
       PermitOpen ${permit_open}
       AllowStreamLocalForwarding no
@@ -43,6 +52,7 @@ write_files:
       GatewayPorts no
       ClientAliveInterval 30
       ClientAliveCountMax 4
+      MaxSessions 1
   - path: /etc/systemd/system/ops-access-timer.service
     owner: root:root
     permissions: "0644"
@@ -86,6 +96,37 @@ write_files:
       [Service]
       Type=oneshot
       ExecStart=/bin/sh /opt/ops-access/failsafe.sh
+  # Cap each request account (its sessions and the aws CLI the token shell starts) on this 512MB instance.
+  - path: /etc/systemd/system/user-.slice.d/50-ops-access.conf
+    owner: root:root
+    permissions: "0644"
+    content: |
+      [Slice]
+      MemoryMax=256M
+      TasksMax=64
+  # Publish this bastion's ed25519 host key with its instance id (SSM /ops/access/hostkey) on every boot; retry until it works.
+  - path: /etc/systemd/system/ops-access-hostkey.service
+    owner: root:root
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=ops access: publish the bastion SSH host key with its instance id
+      After=network-online.target sshd.service
+      Wants=network-online.target
+      StartLimitIntervalSec=0
+
+      [Service]
+      Type=oneshot
+      Environment=AWS_MAX_ATTEMPTS=2
+      Environment=AWS_RETRY_MODE=standard
+      ExecStart=/usr/bin/python3 -I /opt/ops-access/bastion_timer.py --config /etc/ops-access/config.json --publish-hostkey
+      Restart=on-failure
+      RestartSec=30s
+      NoNewPrivileges=yes
+      PrivateTmp=yes
+
+      [Install]
+      WantedBy=multi-user.target
   - path: /etc/systemd/system/ops-access-timer.timer
     owner: root:root
     permissions: "0644"
@@ -110,4 +151,5 @@ runcmd:
   - [systemctl, daemon-reload]
   - [sh, -c, "if systemctl cat sshd.service | grep -qi authorizedkeyscommand; then systemctl mask --now sshd; fi"]
   - [sh, -c, "sshd -t && systemctl restart sshd"]
+  - [systemctl, enable, --now, --no-block, ops-access-hostkey.service]
   - [systemctl, enable, --now, ops-access-timer.timer]

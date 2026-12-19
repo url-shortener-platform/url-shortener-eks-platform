@@ -6,11 +6,16 @@
 
 순서: 입력 검사 → SSM에서 등록 값(IP·salt·공개키)·버전 읽기 → 버전·확인 코드 대조 → 요청 번호 1회 표지
       → 요청 번호별 공개키(/ops/access/key/<rid>, 덮어쓰기 금지, 6-2c) → 태그 붙은 규칙 1개
-      → 회수 1회 예약(못 만들면 규칙 삭제) → 규칙 조회 확인(최종 일관성 지연은 몇 초 다시 봄, 어긋나면 규칙 삭제).
+      → 회수 1회 예약(못 만들면 규칙 삭제) → 규칙 조회 확인(최종 일관성 지연은 몇 초 다시 봄, 어긋나면 규칙 삭제)
+      → DB 회수 1회 예약 → DB 생성 함수 호출(6-2e, 못 만들면 DB 회수 함수를 비동기로 부르고 규칙 삭제).
 bastion 타이머는 살아 있는 규칙이 있는 요청 번호만 그 공개키로 계정을 만든다. 공개키 값은 비밀이 아니지만 결과에는 지문만 낸다.
 규칙 생성 호출이 예외로 끝나면 같은 요청 번호 태그의 규칙을 찾아 지운다(응답 유실 뒤 재시도의 Duplicate 등).
 실패 뒤에도 회수 예약은 지우지 않는다: 규칙 삭제가 실패했거나 조회 지연으로 규칙이 남았을 때의 뒷받침이다.
-결과 outcome: granted / refused(아무것도 만들지 않음) / failed(만들다 멈춤, rule_left: False·True·"unknown").
+DB 계정(6-2e): 생성·회수는 VPC 안 DB 전용 함수(db_access.py)가 한다. 이 함수는 VPC 밖에 있어(EC2·SSM·Scheduler 끝점)
+DB에 직접 닿지 않고, 생성 함수(동기)와 회수 함수(비동기·1회 예약)를 부른다. 회수 예약을 생성보다 먼저 만든다:
+만든 역할에는 늘 회수 예약이 있다. 생성이 어떤 이유로든 확인되지 않으면 회수 함수를 부르고(역할이 남았을 수 있음) 규칙을 지운다.
+결과 outcome: granted / refused(아무것도 만들지 않음) / failed(만들다 멈춤, rule_left: False·True·"unknown",
+DB 단계에서 멈췄으면 db_revoke: "requested"·"failed"(만료 예약이 뒷받침)).
 결과에는 IP·계정 ID·ARN을 넣지 않는다(오류는 코드만, 자세한 문구는 IP를 가려 CloudWatch에만). 남은 규칙은 bastion 타이머와 ops-sweep이 fail-closed로 회수한다(결정 3 수정).
 """
 import datetime as dt
@@ -29,8 +34,17 @@ DESCRIBE_WAITS = (0, 1, 2, 4)  # 막 만든 규칙 조회의 최종 일관성 �
 # 규칙 생성 + 예약 생성이 최악에도 끝나야 "예약 없는 규칙"이 생기지 않는다.
 MIN_LEFT_BEFORE_CLAIM = 60
 MIN_LEFT_BEFORE_CREATE = 45
+# DB 단계 앞 남은 시간 하한(초). 실패 경로까지 덮는다(6-2e 검토 3): DB 회수 예약(최악 16) + 생성 호출(연결 3 + 읽기 50)
+# + 규칙 삭제(16) + DB 회수 요청(16) = 101. 모자라면 DB를 건드리지 않고 규칙을 지운다. 함수 시간 제한은 180초(6-2e에서 늘림).
+MIN_LEFT_BEFORE_DB = 110
+# 생성 호출 바로 앞 하한: 생성(53) + 규칙 삭제(16) + DB 회수 요청(16) = 85. 예약이 오래 걸렸으면 여기서 멈춘다.
+MIN_LEFT_BEFORE_DB_CREATE = 90
+# 생성 함수 시간 제한(30초) + 콜드 스타트 초기화(최대 10초)보다 길게(검토 8). 그래야 응답을 기다리다 포기한 뒤 보내는
+# 회수 요청이 생성 함수보다 늦게 돈다: 생성 함수는 그때 이미 끝났거나 시간 제한으로 끊겼다(끊기면 커밋 전 트랜잭션은 되돌려짐).
+DB_CREATE_READ_TIMEOUT = 50
 CONFIG_ENV = {"group_id": "ACCESS_SG_ID", "schedule_group": "ACCESS_SCHEDULE_GROUP", "schedule_role_arn": "ACCESS_SCHEDULE_ROLE_ARN",
-              "dlq_arn": "ACCESS_SCHEDULE_DLQ_ARN"}
+              "dlq_arn": "ACCESS_SCHEDULE_DLQ_ARN", "db_create_arn": "ACCESS_DB_CREATE_FUNCTION_ARN",
+              "db_revoke_arn": "ACCESS_DB_REVOKE_FUNCTION_ARN", "db_dlq_arn": "ACCESS_DB_DLQ_ARN"}
 
 
 class NotSecureString(Exception):
@@ -184,7 +198,7 @@ def grant(event: Any, aws: Any, now: dt.datetime, cfg: Dict[str, str], sleep: Ca
     rid = event.get("rid") if isinstance(event, dict) and isinstance(event.get("rid"), str) and ar.RID_RE.match(event["rid"]) else None
     try:
         if any(not cfg.get(k) for k in CONFIG_ENV):
-            raise Refused("config", "함수 설정(SG·예약 그룹·예약 역할)이 비어 있음")
+            raise Refused("config", "함수 설정(SG·예약 그룹·예약 역할·DB 함수)이 비어 있음")
         ev = check_event(event, now)
         cidr, key = read_ip(aws, ev)
     except Refused as r:
@@ -258,14 +272,61 @@ def grant(event: Any, aws: Any, now: dt.datetime, cfg: Dict[str, str], sleep: Ca
     problems = verify_rule(rule, gid, cidr, tags, now)
     if problems:
         return undo("verify", "조회 확인 어긋남: " + ", ".join(problems))
-    return dict(base, outcome="granted", rule_id=rule_id)
+    return _grant_db(aws, cfg, ev["rid"], expires, base, rule_id, undo, time_left)
+
+
+def _grant_db(aws: Any, cfg: Dict[str, str], rid: str, expires: dt.datetime, base: Dict[str, Any], rule_id: str,
+              undo: Callable[..., Dict[str, Any]], time_left: Optional[Callable[[], float]]) -> Dict[str, Any]:
+    """6-2e: 요청 번호의 DB 계정(op_<8자리>). 회수 예약 먼저, 그다음 생성. 실패하면 규칙 삭제(undo) 뒤 회수 요청.
+    DB 회수 예약은 지우지 않는다(회수 함수는 역할이 없어도 성공하므로 만료 때 다시 돌아도 무해하다).
+    결과의 db_schedule·db_user는 그것을 만들었거나 만들려 한 뒤에만 싣는다(undo가 같은 base를 쓴다)."""
+    db_user = ar.db_user(rid)
+    schedule = ar.DB_SCHEDULE_PREFIX + rid
+    if time_left is not None and time_left() < MIN_LEFT_BEFORE_DB:
+        return undo("db_time", "함수 남은 시간 부족(DB 계정 안 만듦)")
+    try:
+        aws.create_db_schedule(cfg["schedule_group"], schedule, ar.utc_text(expires), cfg["db_revoke_arn"],
+                               cfg["schedule_role_arn"], cfg["db_dlq_arn"], rid)
+    except Exception as e:  # noqa: BLE001
+        _log("create_db_schedule", e)
+        return undo("db_schedule", "DB 회수 예약 실패(DB 계정 안 만듦): " + _short(e))
+    base.update(db_schedule=schedule)
+    if time_left is not None and time_left() < MIN_LEFT_BEFORE_DB_CREATE:
+        return undo("db_time", "함수 남은 시간 부족(DB 계정 안 만듦, DB 회수 예약은 남김)")
+    base.update(db_user=db_user)
+
+    def db_undo(reason: str) -> Dict[str, Any]:
+        # 네트워크 길(규칙)부터 닫는다. 그다음 DB 회수를 비동기로 부른다(실패해도 만료 예약이 뒷받침).
+        out = undo("db", reason)
+        try:
+            aws.revoke_db(cfg["db_revoke_arn"], rid)
+            out["db_revoke"] = "requested"
+        except Exception as e:  # noqa: BLE001
+            _log("revoke_db", e)
+            out["db_revoke"] = "failed"
+            out["reason"] = out["reason"] + " / DB 회수 요청 실패(만료 예약이 뒷받침): " + _short(e)
+        return out
+
+    try:
+        res = aws.create_db(cfg["db_create_arn"], rid, ar.utc_text(expires))
+    except Exception as e:  # noqa: BLE001
+        _log("create_db", e)
+        return db_undo("DB 계정 생성 호출 실패: " + _short(e))
+    if not isinstance(res, dict) or res.get("outcome") != "created":
+        got = res if isinstance(res, dict) else {}
+        code = "/".join(str(got.get(k) or "") for k in ("outcome", "step"))
+        return db_undo("DB 계정 생성 안 됨(" + ar.mask_ips(code)[:60] + ")")
+    if res.get("db_user") != db_user or res.get("valid_until") != base["expires"]:
+        return db_undo("DB 계정 생성 결과가 요청과 다름")
+    return dict(base, outcome="granted", rule_id=rule_id, replica_ready=res.get("replica_ready") is True)
 
 
 class Boto3Aws:
     """boto3 클라이언트를 감싼다(ec2·ssm·scheduler). 시험은 같은 모양의 가짜 클라이언트로 한다."""
 
-    def __init__(self, ec2: Any, ssm: Any, scheduler: Any):
+    def __init__(self, ec2: Any, ssm: Any, scheduler: Any, lam: Any = None, lam_create: Any = None):
         self.ec2, self.ssm, self.scheduler = ec2, ssm, scheduler
+        self.lam, self.lam_create = lam, lam_create  # lam_create: 읽기 시간 제한을 늘리고 다시 부르지 않는 클라이언트
 
     def get_ip(self, alias: str) -> Tuple[str, int]:
         try:
@@ -321,6 +382,33 @@ class Boto3Aws:
                     "RetryPolicy": {"MaximumRetryAttempts": 5, "MaximumEventAgeInSeconds": 3600},
                     "DeadLetterConfig": {"Arn": dlq_arn}})
 
+    def create_db_schedule(self, group: str, name: str, at_utc: str, function_arn: str, role_arn: str, dlq_arn: str,
+                           rid: str) -> None:
+        """DB 회수 1회 예약(6-2e). 대상은 DB 회수 함수(비동기 호출). 함수 오류는 함수 쪽 재시도·실패 대상(같은 큐)으로,
+        호출 자체의 실패는 이 예약의 재시도·실패 큐로 간다."""
+        self.scheduler.create_schedule(
+            Name=name, GroupName=group,
+            ScheduleExpression=f"at({at_utc[:-1]})", ScheduleExpressionTimezone="UTC",
+            FlexibleTimeWindow={"Mode": "OFF"}, ActionAfterCompletion="DELETE",
+            Description=f"ops access db revoke {name}",
+            Target={"Arn": function_arn, "RoleArn": role_arn, "Input": json.dumps({"rid": rid}),
+                    "RetryPolicy": {"MaximumRetryAttempts": 5, "MaximumEventAgeInSeconds": 3600},
+                    "DeadLetterConfig": {"Arn": dlq_arn}})
+
+    def create_db(self, function_arn: str, rid: str, expires: str) -> Any:
+        """DB 생성 함수 동기 호출. 함수 오류(처리 안 된 예외·시간 초과)는 예외로 바꾼다(문구 없이 종류만)."""
+        resp = self.lam_create.invoke(FunctionName=function_arn, InvocationType="RequestResponse",
+                                      Payload=json.dumps({"rid": rid, "expires": expires}).encode())
+        if resp.get("FunctionError"):
+            raise RuntimeError("DB 생성 함수 오류(" + str(resp["FunctionError"])[:20] + ")")
+        return json.loads(resp["Payload"].read())
+
+    def revoke_db(self, function_arn: str, rid: str) -> None:
+        """DB 회수 함수 비동기 호출(재시도·실패 대상은 함수 쪽 설정)."""
+        resp = self.lam.invoke(FunctionName=function_arn, InvocationType="Event", Payload=json.dumps({"rid": rid}).encode())
+        if resp.get("StatusCode") != 202:
+            raise RuntimeError(f"DB 회수 요청 상태 {resp.get('StatusCode')}")
+
     def delete_schedule(self, group: str, name: str) -> None:
         try:
             self.scheduler.delete_schedule(Name=name, GroupName=group)
@@ -362,6 +450,9 @@ def handler(event: Any, context: Any) -> Dict[str, Any]:  # pragma: no cover - A
     from botocore.config import Config
     # 호출 하나를 최대 약 16초(연결 3 + 읽기 5, 2회)로 묶어 MIN_LEFT_BEFORE_CREATE(45초) 안에 규칙·예약이 끝나게 한다.
     conf = Config(connect_timeout=3, read_timeout=5, retries={"max_attempts": 2, "mode": "standard"})
-    aws = Boto3Aws(boto3.client("ec2", config=conf), boto3.client("ssm", config=conf), boto3.client("scheduler", config=conf))
+    # DB 생성 호출은 다시 부르지 않는다(응답만 잃은 재호출은 "이미 있음"으로 실패해 되돌리기로 간다).
+    create_conf = Config(connect_timeout=3, read_timeout=DB_CREATE_READ_TIMEOUT, retries={"max_attempts": 1, "mode": "standard"})
+    aws = Boto3Aws(boto3.client("ec2", config=conf), boto3.client("ssm", config=conf), boto3.client("scheduler", config=conf),
+                   boto3.client("lambda", config=conf), boto3.client("lambda", config=create_conf))
     return grant(event, aws, dt.datetime.now(dt.timezone.utc), config_from_env(dict(os.environ)),
                  time_left=lambda: context.get_remaining_time_in_millis() / 1000.0)

@@ -22,15 +22,27 @@ module "access" {
   vpc_id                = module.vpc.vpc_id
   bastion_subnet_id     = module.vpc.public_subnets[0]
   rds_security_group_id = aws_security_group.rds.id
-  rds_hosts             = [module.rds.db_instance_address, module.rds_replica.db_instance_address]
   bastion_enabled       = var.access_bastion_enabled
+
+  # DB 전용 함수(6-2e): RDS와 같은 사설 서브넷, 관리 계정 IAM 로그인(기본·복제본), 로그 그룹 /ops/access/db(상시 root)
+  # bastion(6-2e-2): 요청자 터널(sshd PermitOpen)·토큰 서명은 db_hosts.replica, rds-db:connect는 db_resource_ids.replica의 op_만
+  db_subnet_ids = module.vpc.private_subnets
+  db_hosts = {
+    primary = module.rds.db_instance_address
+    replica = module.rds_replica.db_instance_address
+  }
+  db_resource_ids = {
+    primary = module.rds.db_instance_resource_id
+    replica = module.rds_replica.db_instance_resource_id
+  }
+  db_name = module.rds.db_instance_name
 
   oidc_provider_arn = "arn:aws:iam::${var.expected_account_id}:oidc-provider/token.actions.githubusercontent.com"
   github_repository = "${local.github_owner}/${local.github_repo}"
   github_repo_path  = local.github_repo_path
   github_repo_id    = local.github_repo_id
 
-  # 로그 그룹(/ops/access/grant)은 terraform/github-oidc가 만든다. 그 root를 먼저 apply해야 이 plan이 된다.
+  # 로그 그룹(/ops/access/grant, /ops/access/db)은 terraform/github-oidc가 만든다. 그 root를 먼저 apply해야 이 plan이 된다.
   ops_exec_repository = "${local.github_owner}/ops-exec"
   ops_exec_repo_path  = local.ops_exec_repo_path
   ops_exec_repo_id    = local.ops_exec_repo_id

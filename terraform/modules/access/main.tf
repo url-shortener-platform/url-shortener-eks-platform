@@ -111,7 +111,8 @@ resource "aws_cloudwatch_metric_alarm" "revoke_failed" {
   alarm_actions       = var.alarm_actions
 }
 
-# 예약 실행 역할: 이 그룹의 예약만 맡을 수 있고(혼동된 대리인 방지), bastion SG 규칙 삭제와 실패 큐 보내기만 한다.
+# 예약 실행 역할: 이 그룹의 예약만 맡을 수 있고(혼동된 대리인 방지), bastion SG 규칙 삭제와 실패 큐 보내기,
+# DB 회수 함수 부르기(6-2e)만 한다.
 resource "aws_iam_role" "schedule" {
   name        = "${var.name_prefix}-access-revoke-schedule"
   description = "ops access: one-time schedules revoke a bastion SG rule at expiry"
@@ -146,6 +147,19 @@ resource "aws_iam_role_policy" "schedule" {
         Effect   = "Allow"
         Action   = "sqs:SendMessage"
         Resource = aws_sqs_queue.revoke_dlq.arn
+      },
+      {
+        # 6-2e: DB 회수 예약(ops-access-db-<rid>)이 DB 회수 함수를 부른다. 다른 DB 함수는 못 부른다.
+        Sid      = "InvokeDbRevoke"
+        Effect   = "Allow"
+        Action   = "lambda:InvokeFunction"
+        Resource = local.db_function_arns["revoke"]
+      },
+      {
+        Sid      = "SendFailedDbRevokeToDbDlq"
+        Effect   = "Allow"
+        Action   = "sqs:SendMessage"
+        Resource = aws_sqs_queue.db_dlq.arn
       },
     ], local.guard_statements)
   })

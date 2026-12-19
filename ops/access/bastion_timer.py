@@ -9,7 +9,11 @@ bastion에서 root로 1분마다 돈다(systemd timer, 6-2b). 하는 일:
    그보다 오래됐거나 없으면 모든 요청 계정을 잠근다.
 4. 살아 있는 규칙이 있는데 계정이 없는 요청 번호는 부여 함수가 쓴 /ops/access/key/<rid>를 읽어 계정을 만든다(6-2c, 결정 A).
    키 기록의 요청 번호·만료가 규칙 태그와 같을 때만 만든다. 이번 회차 조회가 실패했으면 만들지 않는다.
-   잠긴 계정은 다시 열지 않는다(다시 요청). 계정은 ops-access 그룹·셸 없음이고, 키 줄은 restrict,port-forwarding이다.
+   잠긴 계정은 다시 열지 않는다(다시 요청). 계정은 ops-access 그룹이고, 키 줄은 restrict,port-forwarding에
+   permitopen="<읽기 복제본>:5432"·command="ops-access-token"을 더한다(6-2e-2). 로그인 셸은 토큰 스크립트(db_token.py)다:
+   sshd는 강제 명령을 로그인 셸로 실행하므로(nologin이면 막힘), 셸 자리에서 자기 DB 토큰 하나만 출력하고 다른 명령은 거절한다.
+5. --publish-hostkey(부팅 때 별도 유닛, 6-2e-2 결정 3A): 자기 ed25519 공개 호스트 키를 인스턴스 id와 함께 /ops/access/hostkey에 쓴다.
+   요청자가 키를 그냥 믿는(TOFU) 대신 대조하게. 주석(사설 IP가 든 호스트 이름일 수 있음)은 버린다.
 핵심 인프라 고정 규칙(ops:managed=core)은 설정 파일 core_sources의 SG를 출처로 참조할 때만 남긴다(기본 없음).
 규칙 회수의 주 경로는 부여 때 만든 AWS 1회 예약이다. 이 타이머와 ops-exec ops-sweep은 서로 기대지 않는 다른 경로다.
 bastion 역할은 자기 SG 규칙의 조회·삭제와 요청 번호별 공개키 읽기만 갖는다. 출력(journald)에 IP를 넣지 않는다. Python 3.9 호환, 표준 라이브러리만.
@@ -35,6 +39,11 @@ MAX_CREATES = 3  # 한 회차에 만드는 계정 수. 나머지는 다음 회�
 CREATE_START_LIMIT = 20.0
 MIN_LEFT_TO_CREATE = dt.timedelta(minutes=2)  # 만료가 이보다 가까우면 만들지 않는다(만든 직후 잠김)
 KEYS_DIR = "/etc/ssh/authorized_keys"
+HOSTKEY_PUB = "/etc/ssh/ssh_host_ed25519_key.pub"
+INSTANCE_ID_FILE = "/var/lib/cloud/data/instance-id"  # cloud-init이 IMDS에서 받아 쓴 값(root 소유)
+# 6-2e-2: 요청 계정의 로그인 셸과 강제 명령. cloud-init이 db_token.py를 이 경로에 0755로 두고, sshd ForceCommand에 같은 값을 쓴다.
+TOKEN_SHELL = "/opt/ops-access/db_token.py"
+FORCED_COMMAND = "ops-access-token"
 
 
 def run_once(aws: Any, local: Any, group_id: str, now: dt.datetime, state_path: str,
@@ -122,6 +131,25 @@ def _create_accounts(aws: Any, local: Any, live: Dict[str, str], existing: Any, 
             report["create_errors"].append({"account": rid, "error": _err(e)})
 
 
+def hostkey_record(pub_text: Any, instance_id: Any) -> str:
+    """/ops/access/hostkey 값: {"hostkey": "ssh-ed25519 <base64>", "instance_id": "i-…"}(주석 없음). 형식이 아니면 ValueError."""
+    key = ar.ssh_key(pub_text.strip()) if isinstance(pub_text, str) else None
+    iid = instance_id.strip() if isinstance(instance_id, str) else ""
+    if key is None or not ar.INSTANCE_ID_RE.match(iid):
+        raise ValueError("ed25519 공개 호스트 키·인스턴스 id 형식이 아님")
+    return json.dumps({"hostkey": key, "instance_id": iid}, sort_keys=True, separators=(",", ":"))
+
+
+def publish_hostkey(aws: Any, pub_path: str = HOSTKEY_PUB, id_path: str = INSTANCE_ID_FILE) -> Dict[str, str]:
+    with open(pub_path, encoding="ascii") as f:
+        pub = f.read()
+    with open(id_path, encoding="ascii") as f:
+        value = hostkey_record(pub, f.read())
+    aws.put_hostkey(value)
+    rec = json.loads(value)
+    return {"published": ar.HOSTKEY_PARAM, "instance_id": rec["instance_id"], "fp": ar.key_fp(rec["hostkey"])}
+
+
 def _err(e: BaseException) -> str:
     return ar.mask_ips(f"{type(e).__name__}: {e}")[:300]
 
@@ -178,6 +206,10 @@ class AwsCli:
             raise RuntimeError("규칙 목록 형식이 아님")
         return [r for r in rules if isinstance(r, dict) and r.get("GroupId") == group_id]
 
+    def put_hostkey(self, value: str) -> None:
+        """부팅 때 자기 공개 호스트 키 기록을 /ops/access/hostkey에 덮어쓴다(bastion_hostkey.py, 역할은 이 파라미터 하나만)."""
+        self._call(["ssm", "put-parameter", "--name", ar.HOSTKEY_PARAM, "--type", "String", "--overwrite", "--value", value])
+
     def get_key(self, rid: str) -> str:
         if not ar.RID_RE.match(rid):
             raise ValueError("요청 번호 형식이 아님")
@@ -196,10 +228,12 @@ class AwsCli:
 
 
 class LocalAccounts:
-    """요청 번호 이름 계정을 만들고(키 파일 → useradd), 잠근다(키 파일 삭제 → 만료일 1 → 프로세스 끊기, root)."""
+    """요청 번호 이름 계정을 만들고(키 파일 → useradd), 잠근다(키 파일 삭제 → 만료일 1 → 프로세스 끊기, root).
+    db_host: 키 줄 permitopen=에 넣을 읽기 복제본 주소(설정 파일 db_replica_host). 형식이 아니면 계정을 만들지 않는다."""
 
-    def __init__(self, run: Runner = _run, passwd: str = "/etc/passwd", shadow: str = "/etc/shadow", keys_dir: str = KEYS_DIR):
-        self.run, self.passwd, self.shadow, self.keys_dir = run, passwd, shadow, keys_dir
+    def __init__(self, run: Runner = _run, passwd: str = "/etc/passwd", shadow: str = "/etc/shadow", keys_dir: str = KEYS_DIR,
+                 db_host: str = ""):
+        self.run, self.passwd, self.shadow, self.keys_dir, self.db_host = run, passwd, shadow, keys_dir, db_host
 
     def create(self, name: str, key: str, expires: str) -> None:
         """키 파일(root 소유 0644)을 먼저 쓰고 계정을 만든다. useradd가 실패하면 키 파일을 지운다.
@@ -207,16 +241,21 @@ class LocalAccounts:
         exp = ar.parse_utc(expires)
         if not ar.RID_RE.match(name) or ar.ssh_key(key) != key or exp is None:
             raise ValueError("계정 이름·공개키·만료 형식이 아님")
+        if not isinstance(self.db_host, str) or not ar.DB_HOST_RE.match(self.db_host):
+            raise ValueError("읽기 복제본 주소 형식이 아님")
         path = os.path.join(self.keys_dir, name)
         tmp = path + ".tmp"
         # expiry-time: sshd가 이 시각 뒤에는 키를 받지 않는다(타이머가 멈췄을 때의 뒷받침). 시스템 시간대 기준이라
         # cloud-init이 bastion 시간대를 UTC로 둔다(OpenSSH 8.7, Z 접미사는 쓰지 않음).
+        # permitopen=: 이 키로 여는 터널은 읽기 복제본 5432뿐(sshd PermitOpen과 둘 다 맞아야 열림, 기본(primary)은 없음).
+        # command=: sshd ForceCommand와 같은 값. 설정 파일이 빠져도 이 키로는 토큰 스크립트 말고 실행되지 않는다.
         with open(tmp, "w", encoding="ascii") as f:
-            f.write(f'restrict,port-forwarding,expiry-time="{exp.strftime("%Y%m%d%H%M%S")}" {key}\n')
+            f.write(f'restrict,port-forwarding,permitopen="{self.db_host}:{ar.DB_PORT}",command="{FORCED_COMMAND}",'
+                    f'expiry-time="{exp.strftime("%Y%m%d%H%M%S")}" {key}\n')
         os.chmod(tmp, 0o644)
         os.replace(tmp, path)
         day = (exp + dt.timedelta(days=1)).date().isoformat()
-        p = self.run(["timeout", "10", "useradd", "--no-create-home", "--no-user-group", "--gid", ar.ACCOUNT_GROUP, "--shell", "/usr/sbin/nologin",
+        p = self.run(["timeout", "10", "useradd", "--no-create-home", "--no-user-group", "--gid", ar.ACCOUNT_GROUP, "--shell", TOKEN_SHELL,
                       "--expiredate", day, "--comment", "ops access", name])
         if p.returncode != 0:
             try:
@@ -288,29 +327,41 @@ class _BrokenConfig:
         raise RuntimeError(f"설정 파일 오류: {type(self.err).__name__}")
 
 
-def load(config_path: str) -> Tuple[Any, str, List[str]]:
-    """(AWS 조회기, SG id, core 허용 SG 목록). 설정이 깨졌으면 조회가 늘 실패하는 조회기를 돌려
-    run_once가 저장된 상태나 '모두 잠금'으로 가게 한다(설정 오류로 아무것도 안 하는 fail-open을 막음)."""
+def load(config_path: str) -> Tuple[Any, str, List[str], str]:
+    """(AWS 조회기, SG id, core 허용 SG 목록, 읽기 복제본 주소). 설정이 깨졌으면 조회가 늘 실패하는 조회기를 돌려
+    run_once가 저장된 상태나 '모두 잠금'으로 가게 한다(설정 오류로 아무것도 안 하는 fail-open을 막음).
+    복제본 주소(db_replica_host, 6-2e-2)가 없거나 RDS 이름이 아니어도 깨진 설정이다: permitopen= 없는 키 줄을 만들지 않게."""
     try:
         with open(config_path, encoding="utf-8") as f:
             cfg = json.load(f)
-        region, group_id = cfg["region"], cfg["group_id"]
+        region, group_id, db_host = cfg["region"], cfg["group_id"], cfg["db_replica_host"]
         core = cfg.get("core_sources", [])
         if not (isinstance(region, str) and region and isinstance(group_id, str) and group_id.startswith("sg-")
-                and isinstance(core, list) and all(isinstance(x, str) and x.startswith("sg-") for x in core)):
-            raise ValueError("region·group_id·core_sources 형식")
-        return AwsCli(region), group_id, core
+                and isinstance(core, list) and all(isinstance(x, str) and x.startswith("sg-") for x in core)
+                and isinstance(db_host, str) and ar.DB_HOST_RE.match(db_host)):
+            raise ValueError("region·group_id·core_sources·db_replica_host 형식")
+        return AwsCli(region), group_id, core, db_host
     except Exception as e:  # noqa: BLE001
-        return _BrokenConfig(e), "", []
+        return _BrokenConfig(e), "", [], ""
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:  # pragma: no cover - bastion 실물에서만
     ap = argparse.ArgumentParser(description="bastion 접근 규칙·계정 1분 회수")
     ap.add_argument("--config", default="/etc/ops-access/config.json")
     ap.add_argument("--state", default="/var/lib/ops-access/state.json")
+    ap.add_argument("--publish-hostkey", action="store_true", help="호스트 키를 SSM에 쓰고 끝냄(부팅 유닛, 실패하면 1)")
     a = ap.parse_args(argv)
-    aws, group_id, core = load(a.config)
-    report = run_once(aws, LocalAccounts(), group_id, dt.datetime.now(dt.timezone.utc), a.state, core)
+    aws, group_id, core, db_host = load(a.config)
+    if a.publish_hostkey:
+        try:
+            if not isinstance(aws, AwsCli):
+                raise RuntimeError("설정 파일 오류")
+            print(json.dumps(publish_hostkey(aws), separators=(",", ":")))
+            return 0
+        except Exception as e:  # noqa: BLE001 - systemd가 30초 뒤 다시 돌린다
+            print(json.dumps({"error": _err(e)}, ensure_ascii=False))
+            return 1
+    report = run_once(aws, LocalAccounts(db_host=db_host), group_id, dt.datetime.now(dt.timezone.utc), a.state, core)
     print(json.dumps(report, ensure_ascii=False, separators=(",", ":")))
     # 잠금 자체가 실패했으면(passwd 읽기·usermod·pkill) 1: OnFailure의 비상 잠금(모든 요청 계정)이 돈다.
     # 조회·규칙 삭제 오류는 3(systemd SuccessExitStatus=3: 잠금 판정은 했고 규칙은 1회 예약·ops-sweep도 지운다).

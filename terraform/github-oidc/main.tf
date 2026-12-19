@@ -196,3 +196,10 @@ resource "aws_cloudwatch_log_group" "access_grant" {
   name              = "/ops/access/grant"
   retention_in_days = var.access_log_retention_days
 }
+
+# DB 전용 함수 셋(create·revoke·sweep, 6-2e)의 로그. 관리 계정이 무엇을 만들고 닫았는지의 감사 기록이다.
+# 핵심 root의 modules/access가 이 이름으로 찾는다(없으면 핵심 plan이 멈춘다).
+resource "aws_cloudwatch_log_group" "access_db" {
+  name              = "/ops/access/db"
+  retention_in_days = var.access_log_retention_days
+}

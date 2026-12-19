@@ -48,7 +48,27 @@ output "ops_exec_role_arns" {
   value       = { for k, r in aws_iam_role.ops_exec : k => r.arn }
 }
 
+output "hostkey_parameter_name" {
+  description = "bastion이 부팅 때 공개 호스트 키·인스턴스 id를 쓰는 SSM 파라미터(bastion이 켜져 있을 때만, 6-2e-2)"
+  value       = try(aws_ssm_parameter.hostkey[0].name, null)
+}
+
 output "endpoint_parameter_name" {
   description = "접속 정보 SSM 파라미터(bastion 공개 DNS 이름·DB 주소, 비밀 아님). bastion을 켤 때만 있다(6-2c-3)"
   value       = try(aws_ssm_parameter.endpoint[0].name, null)
+}
+
+output "db_function_security_group_id" {
+  description = "DB 전용 함수 SG. 핵심 root rds.tf의 RDS SG 입구 고정 규칙이 참조한다(6-2e)"
+  value       = aws_security_group.db_fn.id
+}
+
+output "db_function_names" {
+  description = "DB 전용 함수 이름(create·revoke·sweep). ops-exec ops-sweep이 sweep·revoke를 부른다(6-2e-3)"
+  value       = local.db_function_names
+}
+
+output "db_dlq_url" {
+  description = "DB 회수 실패 큐. ops-sweep이 비운다(6-2e-3)"
+  value       = aws_sqs_queue.db_dlq.url
 }

@@ -33,6 +33,15 @@ resource "aws_security_group" "rds" {
     security_groups = [module.access.bastion_security_group_id]
   }
 
+  # 접근 DB 전용 함수(ops-agent 6단계-2e, VPC 안 Lambda)에서 오는 5432. 관리 계정으로 요청 계정을 만들고 닫는다.
+  ingress {
+    description     = "PostgreSQL from ops access DB functions"
+    from_port       = 5432
+    to_port         = 5432
+    protocol        = "tcp"
+    security_groups = [module.access.db_function_security_group_id]
+  }
+
   # 아웃바운드 규칙: RDS에서 모든 포트로 외부로 접근 허용
   egress {
     from_port   = 0 # 모든 포트

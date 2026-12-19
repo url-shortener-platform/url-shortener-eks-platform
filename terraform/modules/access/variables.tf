@@ -33,16 +33,6 @@ variable "rds_security_group_id" {
   type        = string
 }
 
-variable "rds_hosts" {
-  description = "요청자 터널이 열 수 있는 RDS 주소(sshd PermitOpen). 이 주소의 5432 말고는 열 수 없다. 순서는 [기본, 읽기 복제본](접속 정보 endpoint.tf가 이 순서로 이름 붙임)"
-  type        = list(string)
-
-  validation {
-    condition     = length(var.rds_hosts) > 0 && alltrue([for h in var.rds_hosts : can(regex("^[A-Za-z0-9.-]+$", h))])
-    error_message = "rds_hosts는 비어 있지 않은 호스트 이름 목록이어야 합니다."
-  }
-}
-
 variable "bastion_enabled" {
   description = "bastion을 켤지. 기본 꺼짐(결정 ㉯). 켜고 끄는 것은 사용자 터미널 apply(결정 1)"
   type        = bool
@@ -119,6 +109,72 @@ variable "alarm_actions" {
   description = "회수 실패(실패 큐에 메시지) 알람의 알림 대상 ARN. 비면 알람 상태만 남고 ops-sweep이 읽는다(6-2c)"
   type        = list(string)
   default     = []
+}
+
+# ---------- DB 전용 함수(6-2e, db.tf) ----------
+variable "db_subnet_ids" {
+  description = "DB 전용 함수가 붙는 사설 서브넷(RDS와 같은 VPC). 인터넷 길은 필요 없다(IAM 토큰 서명은 로컬 계산)"
+  type        = list(string)
+
+  validation {
+    condition     = length(var.db_subnet_ids) > 0 && alltrue([for s in var.db_subnet_ids : can(regex("^subnet-[0-9a-f]+$", s))])
+    error_message = "db_subnet_ids는 subnet-로 시작하는 id가 하나 이상이어야 합니다."
+  }
+}
+
+variable "db_hosts" {
+  description = "RDS 기본·읽기 복제본 주소. DB 전용 함수가 TLS verify-full로 이 이름에 붙는다. 요청자 터널(sshd PermitOpen·키 줄 permitopen=)과 토큰은 replica 하나만(6-2e-2)"
+  type        = object({ primary = string, replica = string })
+
+  # ops/access/access_rules.py DB_HOST_RE와 같은 꼴(RDS DNS 이름만). 틀린 값이면 bastion 타이머가 모든 요청 계정을 잠근다.
+  validation {
+    condition = alltrue([for h in [var.db_hosts.primary, var.db_hosts.replica] :
+      length(h) <= 253 && can(regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*\\.rds\\.amazonaws\\.com$", h))
+    ]) && var.db_hosts.primary != var.db_hosts.replica
+    error_message = "db_hosts는 서로 다른 RDS DNS 이름(…rds.amazonaws.com) 두 개여야 합니다."
+  }
+}
+
+variable "db_resource_ids" {
+  description = "RDS 기본·읽기 복제본의 DbiResourceId(rds-db:connect 자원 ARN에 쓴다)"
+  type        = object({ primary = string, replica = string })
+
+  validation {
+    condition     = alltrue([for r in [var.db_resource_ids.primary, var.db_resource_ids.replica] : can(regex("^db-[A-Z0-9]+$", r))])
+    error_message = "db_resource_ids는 db-로 시작하는 DbiResourceId여야 합니다."
+  }
+}
+
+variable "db_name" {
+  description = "접속할 데이터베이스 이름"
+  type        = string
+
+  validation {
+    condition     = can(regex("^[a-z][a-z0-9_]{0,62}$", var.db_name))
+    error_message = "db_name은 소문자 식별자여야 합니다."
+  }
+}
+
+variable "db_admin_user" {
+  description = "관리 계정(IAM 로그인 전용, ops/access/sql/first-time.sql이 만든다). op_로 시작하면 안 된다(op_는 요청 계정)"
+  type        = string
+  default     = "ops_access_admin"
+
+  validation {
+    condition     = can(regex("^[a-z][a-z0-9_]{0,62}$", var.db_admin_user)) && !startswith(var.db_admin_user, "op_")
+    error_message = "db_admin_user는 op_가 아닌 소문자 식별자여야 합니다."
+  }
+}
+
+variable "db_log_group_name" {
+  description = "DB 전용 함수 셋의 로그 그룹. 상시 root(terraform/github-oidc)가 만든다(감사 기록 유지)"
+  type        = string
+  default     = "/ops/access/db"
+
+  validation {
+    condition     = can(regex("^/ops/access/[a-z-]+$", var.db_log_group_name))
+    error_message = "로그 그룹은 /ops/access/ 아래 이름이어야 합니다."
+  }
 }
 
 # ---------- ops-exec(비공개) 역할 두 개(6-2c) ----------
