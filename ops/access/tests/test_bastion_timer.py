@@ -16,6 +16,7 @@ import bastion_timer as bt  # noqa: E402
 NOW = dt.datetime(2026, 12, 18, 6, 0, 0, tzinfo=dt.timezone.utc)
 KEY = "ssh-ed25519 " + base64.b64encode(ar.KEY_BLOB_HEAD + bytes(range(32))).decode()
 EXP50 = "2026-12-18T06:50:00Z"  # rule()의 기본 만료(minutes_left=50)
+REPLICA = "replica.test.ap-northeast-2.rds.amazonaws.com"
 
 
 def key_rec(rid, expires=EXP50, key=KEY):
@@ -233,21 +234,28 @@ class RunOnceTest(unittest.TestCase):
 
     def test_load_config(self):
         path = os.path.join(self.tmp.name, "config.json")
-        for body, ok in [(json.dumps({"region": "ap-northeast-2", "group_id": "sg-b", "core_sources": ["sg-mon"]}), True),
-                         (json.dumps({"region": "ap-northeast-2", "group_id": "sg-b"}), True),
-                         (json.dumps({"region": "ap-northeast-2", "group_id": "x"}), False),
-                         (json.dumps({"region": "ap-northeast-2", "group_id": "sg-b", "core_sources": "sg-mon"}), False),
+        base = {"region": "ap-northeast-2", "group_id": "sg-b", "db_replica_host": REPLICA}
+        for body, ok in [(json.dumps(dict(base, core_sources=["sg-mon"])), True),
+                         (json.dumps(base), True),
+                         (json.dumps(dict(base, group_id="x")), False),
+                         (json.dumps(dict(base, core_sources="sg-mon")), False),
+                         # 6-2e-2: 복제본 주소가 없거나 RDS 이름이 아니면 깨진 설정(permitopen= 없는 키 줄을 만들지 않음 → 모두 잠금)
+                         (json.dumps({"region": "ap-northeast-2", "group_id": "sg-b"}), False),
+                         (json.dumps(dict(base, db_replica_host="169.254.169.254")), False),
+                         (json.dumps(dict(base, db_replica_host="evil.example.com")), False),
+                         (json.dumps(dict(base, db_replica_host=REPLICA + '",command="sh')), False),
                          ("{", False)]:
             with open(path, "w") as f:
                 f.write(body)
-            aws, gid, core = bt.load(path)
+            aws, gid, core, host = bt.load(path)
             self.assertEqual(isinstance(aws, bt.AwsCli), ok, body)
+            self.assertEqual(host, REPLICA if ok else "", body)
             if not ok:
                 local = FakeLocal(["op-0123abcd"])
                 rep = bt.run_once(aws, local, gid, NOW + dt.timedelta(hours=1), self.state, core)
                 self.assertEqual(local.locked, ["op-0123abcd"], body)
                 self.assertIn("설정 파일 오류", rep["lookup_error"])
-        aws, gid, core = bt.load(os.path.join(self.tmp.name, "없음.json"))
+        aws, gid, core, host = bt.load(os.path.join(self.tmp.name, "없음.json"))
         self.assertIsInstance(aws, bt._BrokenConfig)
 
     def test_corrupt_or_future_state_is_ignored(self):
@@ -379,14 +387,17 @@ class CliAdapterTest(unittest.TestCase):
                 calls.append(cmd)
                 prog = cmd[2] if cmd[0] == "timeout" else cmd[0]
                 return done(rc.get(prog, 0), err="useradd: user exists")
-            local = bt.LocalAccounts(run, shadow=os.path.join(d, "shadow"), keys_dir=d)
+            local = bt.LocalAccounts(run, shadow=os.path.join(d, "shadow"), keys_dir=d, db_host=REPLICA)
             local.create("op-0123abcd", KEY, "2026-12-18T23:30:00Z")
             path = os.path.join(d, "op-0123abcd")
             with open(path) as f:
-                self.assertEqual(f.read(), 'restrict,port-forwarding,expiry-time="20261218233000" ' + KEY + "\n")
+                # 6-2e-2: 터널은 읽기 복제본 5432만(permitopen=), 세션은 토큰 스크립트만(command=, sshd ForceCommand와 같은 값)
+                self.assertEqual(f.read(), 'restrict,port-forwarding,permitopen="' + REPLICA + ':5432",command="ops-access-token",'
+                                 'expiry-time="20261218233000" ' + KEY + "\n")
             self.assertEqual(oct(os.stat(path).st_mode & 0o777), "0o644")
+            # 로그인 셸은 토큰 스크립트: sshd는 강제 명령을 로그인 셸로 실행한다(nologin이면 막힘)
             self.assertEqual(calls, [["timeout", "10", "useradd", "--no-create-home", "--no-user-group", "--gid", "ops-access", "--shell",
-                                      "/usr/sbin/nologin", "--expiredate", "2026-12-19", "--comment", "ops access", "op-0123abcd"]])
+                                      "/opt/ops-access/db_token.py", "--expiredate", "2026-12-19", "--comment", "ops access", "op-0123abcd"]])
             rc["useradd"] = 9
             with self.assertRaises(RuntimeError):
                 local.create("op-aaaabbbb", KEY, EXP50)
@@ -394,6 +405,13 @@ class CliAdapterTest(unittest.TestCase):
             for bad in [("root", KEY, EXP50), ("op-0123abcd", KEY + " c", EXP50), ("op-0123abcd", KEY, "내일")]:
                 with self.assertRaises(ValueError):
                     local.create(*bad)
+            # 복제본 주소가 없거나 RDS 이름이 아니면 키 파일도 계정도 만들지 않는다
+            calls.clear()
+            for host in ["", "169.254.169.254", REPLICA + ':5432",permitopen="x']:
+                with self.assertRaises(ValueError):
+                    bt.LocalAccounts(run, shadow=os.path.join(d, "shadow"), keys_dir=d, db_host=host).create("op-ccccdddd", KEY, EXP50)
+            self.assertFalse(os.path.exists(os.path.join(d, "op-ccccdddd")))
+            self.assertEqual(calls, [])
 
     def test_lock_removes_key_file(self):
         with tempfile.TemporaryDirectory() as d:
@@ -406,6 +424,46 @@ class CliAdapterTest(unittest.TestCase):
             self.assertTrue(local.lock("op-0123abcd"))  # 키 파일을 지웠으므로 바뀜
             self.assertFalse(os.path.exists(os.path.join(d, "op-0123abcd")))
             self.assertFalse(local.lock("op-0123abcd"))
+
+    def test_aws_cli_put_hostkey(self):
+        calls = []
+
+        def run(cmd):
+            calls.append(cmd)
+            return done(out="{}")
+        bt.AwsCli("ap-northeast-2", run).put_hostkey('{"hostkey":"k","instance_id":"i-0123456789abcdef0"}')
+        self.assertEqual(calls[0][10:], ["ssm", "put-parameter", "--name", "/ops/access/hostkey", "--type", "String", "--overwrite",
+                                         "--value", '{"hostkey":"k","instance_id":"i-0123456789abcdef0"}'])
+
+    def test_hostkey_record_drops_comment_and_checks_shapes(self):
+        iid = "i-0123456789abcdef0"
+        # ssh-keygen 주석(root@ip-10-…: 사설 IP가 든 호스트 이름)은 SSM에 가지 않는다
+        value = bt.hostkey_record(KEY + " root@ip-10-0-1-23.ap-northeast-2.compute.internal\n", iid + "\n")
+        self.assertEqual(value, '{"hostkey":"' + KEY + '","instance_id":"' + iid + '"}')
+        rsa = "ssh-rsa " + base64.b64encode(b"\x00\x00\x00\x07ssh-rsa" + bytes(40)).decode()
+        for pub, i in [(rsa, iid), ("", iid), (None, iid), (KEY, "i-xyz"), (KEY, ""), (KEY, iid + "\nx"), (KEY, None)]:
+            with self.assertRaises(ValueError):
+                bt.hostkey_record(pub, i)
+
+    def test_publish_hostkey_reads_files_and_writes_one_parameter(self):
+        class Aws:
+            values = []
+
+            def put_hostkey(self, value):
+                self.values.append(value)
+        with tempfile.TemporaryDirectory() as d:
+            pub, iid = os.path.join(d, "key.pub"), os.path.join(d, "instance-id")
+            with open(pub, "w") as f:
+                f.write(KEY + " root@host\n")
+            with open(iid, "w") as f:
+                f.write("i-0123456789abcdef0\n")
+            aws = Aws()
+            out = bt.publish_hostkey(aws, pub, iid)
+            self.assertEqual([json.loads(v) for v in aws.values], [{"hostkey": KEY, "instance_id": "i-0123456789abcdef0"}])
+            self.assertEqual(out, {"published": "/ops/access/hostkey", "instance_id": "i-0123456789abcdef0", "fp": ar.key_fp(KEY)})
+            with self.assertRaises(OSError):
+                bt.publish_hostkey(aws, os.path.join(d, "없음"), iid)
+        self.assertEqual(bt.HOSTKEY_PUB, "/etc/ssh/ssh_host_ed25519_key.pub")
 
     def test_aws_cli_get_key(self):
         calls = []

@@ -52,14 +52,14 @@ IAM은 SG까지만 묶고 포트·CIDR은 묶지 못한다(EC2 서비스 권한 
 | 자원 | 내용 |
 |---|---|
 | bastion SG | ingress 인자 없음(요청 규칙은 terraform이 건드리지 않음). 출구는 RDS SG 5432와 HTTPS 443뿐. RDS SG 쪽 입구는 핵심 root `rds.tf`의 고정 규칙. 교체할 때는 새 SG를 먼저 만든다(`create_before_destroy`) |
-| bastion(기본 꺼짐) | AL2023 arm64 `t4g.nano`, 공인 서브넷, IMDSv2·홉 1. 키 쌍이 없다. EC2 Instance Connect는 지우고, 남아 있으면 sshd를 막는다(옆문보다 SSH 없음). SSM 에이전트는 부팅 초기(`bootcmd`)에 막는다. cloud-init이 이 디렉터리의 `access_rules.py`·`bastion_timer.py`, 설정 파일, sshd 설정을 쓰고 마지막에 1분 타이머를 켠다. sshd는 `ops-access` 그룹만 받고, 셸·TTY 없이 RDS 주소의 5432로만 터널을 연다(`PermitOpen`). 타이머가 비정상으로 끝나면(잡지 못한 예외·50초 시간 제한·import 실패·계정 잠금 실패) 비상 유닛이 모든 요청 계정을 잠그고 세션을 끊는다. 조회·규칙 삭제 오류는 종료 코드 3이고 비상 유닛을 부르지 않는다 |
+| bastion(기본 꺼짐) | AL2023 arm64 `t4g.nano`, 공인 서브넷, IMDSv2·홉 1. 키 쌍이 없다. EC2 Instance Connect는 지우고, 남아 있으면 sshd를 막는다(옆문보다 SSH 없음). SSM 에이전트는 부팅 초기(`bootcmd`)에 막는다. cloud-init이 이 디렉터리의 `access_rules.py`·`bastion_timer.py`, 설정 파일, sshd 설정을 쓰고 마지막에 1분 타이머를 켠다. sshd는 `ops-access` 그룹만 받고, TTY 없이 읽기 복제본의 5432로만 터널을 연다(`PermitOpen`, 6-2e-2부터 기본(primary) 없음). 세션은 강제 명령(`ForceCommand ops-access-token`)으로 토큰 스크립트만 돈다(아래 "DB 토큰"). 호스트 키는 ed25519 하나만 내놓는다(`HostKey`). 접속 하나에 세션 하나(`MaxSessions 1`), 요청 계정마다 `MemoryMax=256M`·`TasksMax=64`(`user-.slice.d`) 타이머가 비정상으로 끝나면(잡지 못한 예외·50초 시간 제한·import 실패·계정 잠금 실패) 비상 유닛이 모든 요청 계정을 잠그고 세션을 끊는다. 조회·규칙 삭제 오류는 종료 코드 3이고 비상 유닛을 부르지 않는다 |
 | 부여 함수 | `grant.handler`, python3.13 arm64, 시간 제한 120초(함수의 남은 시간 하한 60·45초와 맞춤). 환경 변수 `ACCESS_SG_ID`·`ACCESS_SCHEDULE_GROUP`·`ACCESS_SCHEDULE_ROLE_ARN`·`ACCESS_SCHEDULE_DLQ_ARN`. 로그는 상시 root(`terraform/github-oidc`)의 `/ops/access/grant`(90일)에 쓴다(`logging_config`, 6-2c 결정 A). 그 root를 먼저 apply해야 핵심 plan이 된다 |
 | 부여 함수 역할 | IP 읽기(`/ops/access/ip/*`), 요청 번호 표지(`/ops/access/used/*`)·요청 번호별 공개키(`/ops/access/key/*`) 쓰기(둘 다 `ssm:Overwrite=false`만), bastion SG에만 규칙 추가(새 규칙 자원은 `ops:managed=access`·태그 키 다섯 개 조건), 생성 때 태그만, 되돌리기 삭제, 그룹 안 예약 만들기(지우기 권한 없음), 예약 역할을 Scheduler에만 넘기기 |
 | 예약 역할 | 이 계정의 `ops-access` 그룹 예약만 맡음(`aws:SourceArn`·`aws:SourceAccount`). bastion SG 규칙 삭제, 실패 큐 보내기 |
-| bastion 역할 | 규칙 조회, bastion SG 규칙 삭제, 요청 번호별 공개키 읽기(`/ops/access/key/*`). IP 등록 값은 못 읽는다 |
+| bastion 역할 | 규칙 조회, bastion SG 규칙 삭제, 요청 번호별 공개키 읽기(`/ops/access/key/*`). IP 등록 값은 못 읽는다. 6-2e-2: 읽기 복제본의 `op_????????` DB 사용자로 `rds-db:connect`(토큰 서명), 자기 호스트 키 쓰기(`/ops/access/hostkey` 하나, 별도 정책에서 지금 인스턴스 자격으로만: `ec2:SourceInstanceARN`. 옛 bastion에서 빼낸 자격으로 새 키 기록을 위조하지 못하게) |
 | access-apply 호출 역할 | main의 `access-apply.yml`이 `access-apply` 환경 승인 뒤에만 맡음. 부여 함수 호출 하나 |
 | ops-exec 역할 둘(6-2c) | 비공개 ops-exec main의 workflow 하나씩에만 묶는다(환경 없음). `access`(`ops-access.yml`): IP·공개키 등록(`/ops/access/ip/*` 쓰기), 규칙 조회. `sweep`(`ops-sweep.yml`): 규칙 조회, bastion SG 규칙 삭제(승인 기록 대조, fail-closed), 실패 큐 비우기, `/ops/access/used`·`/ops/access/key` 목록·삭제. 둘 다 규칙 추가·예약·등록 값 읽기 없음. 단 규칙 조회로 부여 규칙의 CIDR(요청자 IP)은 보이므로(자원 단위 권한 없음), ops-exec 코드는 규칙 id·태그만 쓰고 CIDR을 기록·출력하지 않는다. 두 workflow에는 `workflow_call`을 두지 않는다(다른 workflow가 같은 `job_workflow_ref`로 역할을 얻지 못하게) |
-| 접속 정보(6-2c-3) | bastion을 켤 때만 SSM `/ops/access/endpoint`(String, 비밀 아님)에 `{"bastion": EC2 공개 DNS 이름, "db": {"primary", "replica"}}`를 쓴다. `db`는 sshd `PermitOpen`과 글자까지 같은 `rds_hosts`(순서 [기본, 읽기 복제본]). ops-exec access 역할만 이 파라미터 하나를 읽는다(`ReadEndpoint`). 등록 전에 없으면(bastion 꺼짐) IP를 등록하지 않고 거절하고, 부여 확인 때 결과 표지에 실어 Hermes가 결과물의 접속 명령(`ssh -N -L 5432:<DB 주소>:5432 op-xxxxxxxx@<bastion>`)에 쓴다. IP가 아니라 이름인 까닭: ops-agent·ops-exec가 IPv4 모양을 모두 가린다. bastion을 끄면 함께 지워져 낡은 주소가 남지 않는다 |
+| 접속 정보(6-2c-3, 6-2e-2) | bastion을 켤 때만 SSM `/ops/access/endpoint`(String, 비밀 아님)에 `{"bastion": EC2 공개 DNS 이름, "instance_id": "i-…", "db": {"replica": 주소}, "dbname": 이름}`을 쓴다. `db.replica`는 sshd `PermitOpen`·키 줄 `permitopen=`과 글자까지 같은 `db_hosts.replica`이고 TLS `verify-full`의 이름이다. 기본(primary)은 터널로 닿지 않으므로 싣지 않는다. 호스트 키는 따로 `/ops/access/hostkey`(아래 "DB 토큰"). ops-exec access 역할만 이 두 파라미터를 읽는다(`ReadEndpoint`·`ReadBastionHostKey`). 등록 전에 없으면(bastion 꺼짐) IP를 등록하지 않고 거절하고, 부여 확인 때 결과 표지에 실어 Hermes가 결과물의 접속 명령(`ssh -N -L 5432:<DB 주소>:5432 op-xxxxxxxx@<bastion>`)에 쓴다. IP가 아니라 이름인 까닭: ops-agent·ops-exec가 IPv4 모양을 모두 가린다. bastion을 끄면 함께 지워져 낡은 주소가 남지 않는다 |
 | 실패 큐·알람 | 예약이 재시도까지 실패하면 SQS로 간다. 새 메시지가 들어올 때마다 CloudWatch 알람이 울린다(`NumberOfMessagesSent`, 1분 지표를 15분 창으로). 규칙이 이미 지워진 뒤의 예약(부여 되돌리기, 타이머가 먼저 지움)도 NotFound로 여기 오며 무해하다. 알림 대상은 비어 있고 6-2c ops-sweep이 큐를 비우며 가른다 |
 
 세 역할(부여 함수·예약·bastion)은 모두 `ec2:ModifySecurityGroupRules`·설명 바꾸기·태그 지우기와 생성 때 밖의 `ec2:CreateTags`를 거부한다. 계정 전체는 SCP가 없어 막지 못하므로, 다른 주체가 바꾼 규칙은 타이머·ops-sweep이 내용으로 걸러낸다.
@@ -70,7 +70,7 @@ IAM은 SG까지만 묶고 포트·CIDR은 묶지 못한다(EC2 서비스 권한 
 
 타이머는 잠금·규칙 삭제 뒤에, 살아 있는 규칙이 있는데 계정이 없는 요청 번호마다:
 1. `/ops/access/key/<rid>`를 읽어 요청 번호·만료(규칙 태그 `ops:expires`)·키 형식을 대조한다. 하나라도 다르면 만들지 않는다.
-2. 키 파일 `/etc/ssh/authorized_keys/<rid>`(root 0644, `restrict,port-forwarding,expiry-time="<규칙 만료>" ssh-ed25519 …`)를 먼저 쓰고, `useradd`(10초 제한, 그룹 `ops-access`, 셸 `/usr/sbin/nologin`, 홈 없음, 계정 만료일 = 규칙 만료 다음 날 UTC)를 한다. useradd가 실패하면 키 파일을 지운다. `expiry-time`은 시스템 시간대 기준이라 cloud-init이 bastion을 UTC로 둔다. 타이머가 멈춰도 sshd가 만료 뒤 키를 받지 않는다.
+2. 키 파일 `/etc/ssh/authorized_keys/<rid>`(root 0644, `restrict,port-forwarding,permitopen="<복제본>:5432",command="ops-access-token",expiry-time="<규칙 만료>" ssh-ed25519 …`)를 먼저 쓰고, `useradd`(10초 제한, 그룹 `ops-access`, 셸 `/opt/ops-access/db_token.py`, 홈 없음, 계정 만료일 = 규칙 만료 다음 날 UTC)를 한다. 설정 파일에 복제본 주소(`db_replica_host`, RDS 이름)가 없으면 깨진 설정으로 보고 모든 요청 계정을 잠근다. useradd가 실패하면 키 파일을 지운다. `expiry-time`은 시스템 시간대 기준이라 cloud-init이 bastion을 UTC로 둔다. 타이머가 멈춰도 sshd가 만료 뒤 키를 받지 않는다.
 3. 한 회차에 3개까지, 시작 뒤 20초 안에서만 새로 시작한다(계정 하나 최악 26초: 키 조회 연결 3초·읽기 5초 × 2회 + useradd 10초 → 50초 시간 제한 안). 만료까지 2분 미만이면 만들지 않는다. 이번 회차 조회가 실패했거나 계정 목록을 못 읽었으면 만들지 않는다.
 
 잠글 때는 키 파일부터 지운다. 잠긴 계정은 규칙이 다시 보여도 열지 않는다(다시 요청). 비상 유닛도 `op-*` 키 파일을 모두 지운다. 계정을 못 만들면 들어갈 수 없을 뿐이다(fail-closed, 종료 코드 3).
@@ -78,7 +78,7 @@ IAM은 SG까지만 묶고 포트·CIDR은 묶지 못한다(EC2 서비스 권한 
 ## DB 계정(6-2e, 12-19 확정안: 사이트 65 `#s6p-t2e`)
 
 요청자는 bastion 터널로 RDS **읽기 복제본**에 `op_<8자리>`(요청 번호 `op-<8자리>`와 짝)로 로그인한다. 비밀번호는 없고 IAM 토큰(15분)을 쓴다
-(토큰은 6-2e-2에서 bastion이 준다). 계정은 VPC 안 DB 전용 함수가 관리 계정 `ops_access_admin`(IAM 로그인 전용)으로 만들고 닫는다.
+(토큰은 bastion이 준다: 아래 "DB 토큰"). 계정은 VPC 안 DB 전용 함수가 관리 계정 `ops_access_admin`(IAM 로그인 전용)으로 만들고 닫는다.
 
 | 함수 | 부르는 쪽(IAM으로 묶음) | 하는 일 |
 |---|---|---|
@@ -101,6 +101,37 @@ IAM은 SG까지만 묶고 포트·CIDR은 묶지 못한다(EC2 서비스 권한 
 
 처음 한 번(사용자, AWS 켤 때): master로 `sql/first-time.sql`, 이어서 `sql/admin-log.sql`(R2에서 확인). 그다음 핵심 root apply.
 
+## DB 토큰(6-2e-2, 확정안 ㉢)
+
+같은 SSH 키로 **명령 없이** 접속하면(`ssh -T op-xxxxxxxx@<bastion>`) 그 요청자 자신의 IAM 토큰 한 줄만 stdout에 나온다. 터널은 따로 `ssh -N -L 5432:<복제본>:5432 …`(세션이 없어 토큰 스크립트가 돌지 않는다).
+
+- 왜 로그인 셸인가: sshd는 강제 명령(`ForceCommand`·키 줄 `command=`)을 사용자의 로그인 셸로 `<셸> -c <명령>` 꼴로 실행한다. 셸이 `nologin`이면 그 자리에서 막힌다. 그래서 요청 계정의 셸을 토큰 스크립트 `db_token.py` 자신으로 둔다(0755 root, `#!/usr/bin/python3 -I`).
+- 스크립트는 인자가 정확히 `-c ops-access-token`이고 요청자가 보낸 명령(`SSH_ORIGINAL_COMMAND`: 명령·scp·sftp)이 없을 때만 토큰을 만든다. 다른 것은 모두 거절한다.
+- DB 사용자는 실제 uid의 계정 이름에서만 정한다(`op-1a2b3c4d` → `op_1a2b3c4d`). 환경 변수·인자는 쓰지 않는다. 요청자는 셸이 없어 다른 이름으로 서명시키지 못한다.
+- 서명은 bastion 역할로 aws CLI가 로컬에서 한다(`rds generate-db-auth-token`, 대상은 설정 파일의 복제본 하나, 포트 5432). 역할의 `rds-db:connect`는 복제본 DbiResourceId의 `op_????????`뿐이다. 기본·관리 계정은 없다. aws CLI에는 고정 환경만 넘긴다(요청자가 보낼 수 있는 `LANG`·`LC_*` 등은 넘기지 않음, 설정·자격 파일 `/dev/null`, 자격은 IMDSv2 인스턴스 역할).
+- 토큰에는 역할의 액세스 키 id와 세션 토큰이 들어 있지만 비밀 키는 없다. 그래서 다른 AWS 요청에 서명할 수 없다(SigV4 presign, RDS IAM 토큰의 보통 모양).
+- 출력이 이 복제본·이 사용자의 토큰 꼴이 아니면 내보내지 않는다. 토큰은 stdout에만 쓴다. syslog(authpriv)에는 계정 이름과 결과 코드만 남긴다(aws 실패 때 stderr 한 줄을 IPv4 모양을 가려 200자까지). 토큰·요청자 명령·IP는 넣지 않는다.
+- 이 스크립트는 요청자 권한으로 돈다. 그래서 같은 디렉터리의 모듈을 import하지 않는다. 식(`DB_HOST_RE` 등)은 시험이 `access_rules`와 같은지 본다.
+
+호스트 키(결정 3A): bastion은 켤 때마다 새로 만들어진다. 부팅 때 `ops-access-hostkey.service`(실패하면 30초 뒤 다시)가 `bastion_timer.py --publish-hostkey`로 `{"hostkey": "ssh-ed25519 …", "instance_id": "i-…"}`를 SSM `/ops/access/hostkey`(String)에 덮어쓴다. 공개키 줄의 주석(사설 IP가 든 호스트 이름일 수 있음)은 버린다. 파라미터는 terraform이 빈 값으로 bastion보다 먼저 만들고(`ignore_changes = [value]`) bastion을 끄면 지운다. ops-exec는 접속 정보의 `instance_id`와 같을 때만 이 키를 안내에 싣는다(6-2e-3). 그래야 바꿔 만든 직후의 낡은 키를 거른다.
+
+접속 안내에 쓰는 값의 출처(6-2e-3에서 ops-exec가 씀):
+
+| 값 | 출처 |
+|---|---|
+| bastion 이름·인스턴스 id | `/ops/access/endpoint`의 `bastion`·`instance_id`(terraform, bastion과 함께 만들고 지움) |
+| 복제본 주소(터널 목적지, psql `host=`, verify-full 이름) | `/ops/access/endpoint`의 `db.replica` = `db_hosts.replica` = sshd `PermitOpen`·키 줄 `permitopen=` |
+| DB 이름 | `/ops/access/endpoint`의 `dbname` |
+| DB 사용자 | 요청 번호에서 계산(`op_<8자리>`) |
+| 호스트 키(known_hosts 줄·지문) | `/ops/access/hostkey`(bastion이 부팅 때 씀). `instance_id`가 접속 정보와 같아야 쓴다 |
+| CA 묶음 | `ops/access/rds-ca-ap-northeast-2.pem`(공개 문서, 6-2e-1) |
+
+user_data 크기: 코드 세 파일을 gzip해 넣는다. EC2 한도 16KB에 남은 여유는 약 550바이트다(6-2e-2 기준). bastion 코드를 더 넣으면 terraform 시험(`bastion_on_is_locked_down`)이 먼저 막는다.
+
+남은 위험(6-2e-2 경계 검토 낮음, 받아들임): aws CLI는 요청자 uid로 IMDS에서 bastion 역할 자격을 받는다. 그래서 이 스크립트가 경계다. 여기에 결함이 생겨 요청자가 코드를 돌리게 되면 역할 전체를 얻는다(다른 `op_` 서명, 자기 SG 규칙 삭제). 막는 길은 서명을 다른 uid의 도우미로 옮기고 `ops-access` gid의 IMDS를 막는 것이다(sudo 고정 명령 + iptables owner). 사용자 결정 전까지는 스크립트를 작게 두고 시험으로 지킨다.
+
+AWS를 켤 때(R2) 실물로 볼 것: PAM·sshd가 토큰 스크립트를 로그인 셸로 받는지(SELinux 포함), `ssh-keyscan`에 ed25519 하나만 나오는지, 호스트 키 파라미터가 부팅 뒤 채워지는지, `op_????????` 자원으로 토큰 로그인이 되는지(복제본 되고 기본 거절), 키 줄 `permitopen=`으로 기본 주소 터널이 거절되는지, `HOME=/nonexistent`에서 aws CLI가 토큰을 내는지, 호스트 키 쓰기가 `ec2:SourceInstanceARN` 조건으로 되는지(정책이 인스턴스 뒤에 붙어 첫 몇 번은 거절), `sshd -T`의 hostkey가 하나인지(`HostKey`는 누적), 요청 계정 세션이 `user-<uid>.slice` 상한을 받는지, 동시 세션 때 메모리와 타이머 주기.
+
 ## 승인 관문 `access-apply.yml`(6-2c)
 
 비공개 ops-exec가 ops-gate App으로 부른다. 입력은 요청 번호·확인 코드(run 이름)·별칭·시간·not_after·IP 버전뿐이다(IP 없음). 환경 `access-apply` 승인 뒤 호출 역할을 맡아 함수를 **한 번** 부른다(`AWS_MAX_ATTEMPTS=1`, `--cli-read-timeout 150`). CLI가 다시 부르면 두 번째 호출은 `refused`(요청 번호 사용됨)지만 첫 호출은 `granted`일 수 있기 때문이다. 다시 실행·정지 표시(`OPS_EXEC_STOP`≠0)·not_after 지남이면 호출 0회. 결과 줄에는 outcome·단계·만료·규칙 id·키 지문만 쓰고 IPv4 모양은 다시 가린다. `granted`가 아니면 job이 실패한다. 저장소 변수: `ACCESS_APPLY_ROLE_ARN`(핵심 root 출력), `ACCESS_GRANT_FUNCTION`(비우면 `urlshortener-access-grant`).
@@ -115,7 +146,7 @@ IAM은 SG까지만 묶고 포트·CIDR은 묶지 못한다(EC2 서비스 권한 
 ## 시험
 
 ```bash
-python3 -B -m unittest discover -s ops/access/tests
+python3 -B -m unittest discover -s ops/access/tests   # 토큰 스크립트(test_db_token)·호스트 키(test_bastion_timer) 포함
 bash ops/access/tests/db_rehearsal.sh   # 6-2e: PG17 기본+복제본 컨테이너(docker), CI db-rehearsal 작업
 ```
 

@@ -33,16 +33,6 @@ variable "rds_security_group_id" {
   type        = string
 }
 
-variable "rds_hosts" {
-  description = "요청자 터널이 열 수 있는 RDS 주소(sshd PermitOpen). 이 주소의 5432 말고는 열 수 없다. 순서는 [기본, 읽기 복제본](접속 정보 endpoint.tf가 이 순서로 이름 붙임)"
-  type        = list(string)
-
-  validation {
-    condition     = length(var.rds_hosts) > 0 && alltrue([for h in var.rds_hosts : can(regex("^[A-Za-z0-9.-]+$", h))])
-    error_message = "rds_hosts는 비어 있지 않은 호스트 이름 목록이어야 합니다."
-  }
-}
-
 variable "bastion_enabled" {
   description = "bastion을 켤지. 기본 꺼짐(결정 ㉯). 켜고 끄는 것은 사용자 터미널 apply(결정 1)"
   type        = bool
@@ -133,12 +123,15 @@ variable "db_subnet_ids" {
 }
 
 variable "db_hosts" {
-  description = "RDS 기본·읽기 복제본 주소. DB 전용 함수가 TLS verify-full로 이 이름에 붙는다"
+  description = "RDS 기본·읽기 복제본 주소. DB 전용 함수가 TLS verify-full로 이 이름에 붙는다. 요청자 터널(sshd PermitOpen·키 줄 permitopen=)과 토큰은 replica 하나만(6-2e-2)"
   type        = object({ primary = string, replica = string })
 
+  # ops/access/access_rules.py DB_HOST_RE와 같은 꼴(RDS DNS 이름만). 틀린 값이면 bastion 타이머가 모든 요청 계정을 잠근다.
   validation {
-    condition     = alltrue([for h in [var.db_hosts.primary, var.db_hosts.replica] : can(regex("^[a-z0-9][a-z0-9.-]+[a-z0-9]$", h))]) && var.db_hosts.primary != var.db_hosts.replica
-    error_message = "db_hosts는 서로 다른 DNS 이름 두 개여야 합니다."
+    condition = alltrue([for h in [var.db_hosts.primary, var.db_hosts.replica] :
+      length(h) <= 253 && can(regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*\\.rds\\.amazonaws\\.com$", h))
+    ]) && var.db_hosts.primary != var.db_hosts.replica
+    error_message = "db_hosts는 서로 다른 RDS DNS 이름(…rds.amazonaws.com) 두 개여야 합니다."
   }
 }
 

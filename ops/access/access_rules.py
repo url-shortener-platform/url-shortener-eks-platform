@@ -49,6 +49,14 @@ SCHEDULE_PREFIX = "ops-access-"
 # 6-2e: 요청 번호별 DB 계정(op_<8자리>, OS 계정 op-<8자리>와 짝)과 그 회수 1회 예약(DB 회수 함수 호출).
 DB_SCHEDULE_PREFIX = "ops-access-db-"
 DB_USER_RE = re.compile(r"^op_[0-9a-f]{8}\Z")
+# 6-2e-2: 요청자 터널이 열 수 있는 곳은 읽기 복제본 하나다(sshd PermitOpen, 키 줄 permitopen=, 토큰 스크립트의 서명 주소).
+# RDS DNS 이름만 받는다(IP 모양·다른 이름은 거절: 설정이 틀리면 타이머가 모두 잠그고 토큰 스크립트는 거절한다).
+# db_token.py에 같은 식이 있다(그 파일은 다른 모듈을 import하지 않는다). 시험이 둘이 같은지 본다.
+DB_HOST_RE = re.compile(r"^(?=.{1,253}\Z)[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*\.rds\.amazonaws\.com\Z")
+DB_PORT = 5432
+# bastion이 부팅 때 자기 ed25519 공개 호스트 키를 인스턴스 id와 함께 쓰는 곳(결정 3A, bastion_hostkey.py). terraform이 만들고 지운다.
+HOSTKEY_PARAM = "/ops/access/hostkey"
+INSTANCE_ID_RE = re.compile(r"^i-[0-9a-f]{8,17}\Z")
 
 
 def db_user(rid: str) -> str:

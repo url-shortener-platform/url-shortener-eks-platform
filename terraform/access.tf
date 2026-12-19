@@ -22,10 +22,10 @@ module "access" {
   vpc_id                = module.vpc.vpc_id
   bastion_subnet_id     = module.vpc.public_subnets[0]
   rds_security_group_id = aws_security_group.rds.id
-  rds_hosts             = [module.rds.db_instance_address, module.rds_replica.db_instance_address]
   bastion_enabled       = var.access_bastion_enabled
 
   # DB 전용 함수(6-2e): RDS와 같은 사설 서브넷, 관리 계정 IAM 로그인(기본·복제본), 로그 그룹 /ops/access/db(상시 root)
+  # bastion(6-2e-2): 요청자 터널(sshd PermitOpen)·토큰 서명은 db_hosts.replica, rds-db:connect는 db_resource_ids.replica의 op_만
   db_subnet_ids = module.vpc.private_subnets
   db_hosts = {
     primary = module.rds.db_instance_address

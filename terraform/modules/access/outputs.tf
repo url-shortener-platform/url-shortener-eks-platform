@@ -48,6 +48,11 @@ output "ops_exec_role_arns" {
   value       = { for k, r in aws_iam_role.ops_exec : k => r.arn }
 }
 
+output "hostkey_parameter_name" {
+  description = "bastion이 부팅 때 공개 호스트 키·인스턴스 id를 쓰는 SSM 파라미터(bastion이 켜져 있을 때만, 6-2e-2)"
+  value       = try(aws_ssm_parameter.hostkey[0].name, null)
+}
+
 output "endpoint_parameter_name" {
   description = "접속 정보 SSM 파라미터(bastion 공개 DNS 이름·DB 주소, 비밀 아님). bastion을 켤 때만 있다(6-2c-3)"
   value       = try(aws_ssm_parameter.endpoint[0].name, null)

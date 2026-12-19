@@ -80,7 +80,6 @@ variables {
   vpc_id                = "vpc-0test"
   bastion_subnet_id     = "subnet-0public"
   rds_security_group_id = "sg-0rds000000000000"
-  rds_hosts             = ["primary.test.ap-northeast-2.rds.amazonaws.com", "replica.test.ap-northeast-2.rds.amazonaws.com"]
   oidc_provider_arn     = "arn:aws:iam::123456789012:oidc-provider/token.actions.githubusercontent.com"
   github_repository     = "example-org/example-repo"
   github_repo_path      = "example-org@111/example-repo@222"
@@ -102,8 +101,12 @@ variables {
 
 run "bastion_is_off_by_default_and_function_is_wired" {
   assert {
-    condition     = length(aws_instance.bastion) == 0 && output.bastion_public_ip == null && length(aws_ssm_parameter.endpoint) == 0 && output.endpoint_parameter_name == null
-    error_message = "bastion은 기본 꺼짐이어야 하고, 꺼져 있으면 접속 정보 파라미터도 없어야 합니다(낡은 주소를 남기지 않음)."
+    condition = (
+      length(aws_instance.bastion) == 0 && output.bastion_public_ip == null && length(aws_iam_role_policy.bastion_hostkey) == 0 &&
+      length(aws_ssm_parameter.endpoint) == 0 && output.endpoint_parameter_name == null &&
+      length(aws_ssm_parameter.hostkey) == 0 && output.hostkey_parameter_name == null
+    )
+    error_message = "bastion은 기본 꺼짐이어야 하고, 꺼져 있으면 접속 정보·호스트 키 파라미터도 없어야 합니다(낡은 주소·키를 남기지 않음)."
   }
   assert {
     condition = (
@@ -348,8 +351,14 @@ run "role_policies_match_exactly" {
         Action   = "ssm:GetParameter"
         Resource = "arn:aws:ssm:ap-northeast-2:123456789012:parameter/ops/access/key/*"
       },
+      {
+        Sid      = "ConnectAsRequestUserOnReplicaOnly"
+        Effect   = "Allow"
+        Action   = "rds-db:connect"
+        Resource = "arn:aws:rds-db:ap-northeast-2:123456789012:dbuser:db-REPLICA0TEST/op_????????"
+      },
     ], slice(jsondecode(aws_iam_role_policy.grant.policy).Statement, 11, 13))
-    error_message = "bastion 역할 정책은 규칙 조회, 자기 SG 규칙 삭제, 요청 번호별 공개키 읽기, 공통 거부뿐이어야 합니다(IP 등록 값 읽기 없음)."
+    error_message = "bastion 역할 정책은 규칙 조회, 자기 SG 규칙 삭제, 요청 번호별 공개키 읽기, 복제본 op_ 토큰 서명, 공통 거부뿐이어야 합니다(IP 등록 값 읽기·기본 DB·관리 계정 없음)."
   }
 }
 
@@ -377,11 +386,13 @@ run "schedule_and_bastion_roles_only_revoke_own_sg" {
       for p in [aws_iam_role_policy.schedule.policy, aws_iam_role_policy.bastion.policy] :
       alltrue([
         for s in jsondecode(p).Statement :
-        contains(["ec2:RevokeSecurityGroupIngress", "ec2:DescribeSecurityGroupRules", "sqs:SendMessage", "ssm:GetParameter", "lambda:InvokeFunction"], s.Action)
+        contains(["ec2:RevokeSecurityGroupIngress", "ec2:DescribeSecurityGroupRules", "sqs:SendMessage", "ssm:GetParameter", "lambda:InvokeFunction",
+        "rds-db:connect"], s.Action)
         if s.Effect == "Allow"
       ])
     ])
-    error_message = "예약·bastion 역할의 허용은 규칙 조회·삭제(와 예약의 실패 큐 보내기, bastion의 키 읽기)뿐이어야 합니다."
+    # rds-db:connect는 bastion의 복제본 op_ 토큰 서명(6-2e-2). 자원은 role_policies_match_exactly가 본다. 호스트 키 쓰기는 별도 정책.
+    error_message = "예약·bastion 역할의 허용은 규칙 조회·삭제(와 예약의 실패 큐 보내기, bastion의 키 읽기·토큰 서명)뿐이어야 합니다."
   }
   assert {
     condition = alltrue([
@@ -431,21 +442,42 @@ run "bastion_on_is_locked_down" {
     bastion_enabled = true
   }
   assert {
-    # 접속 정보(6-2c-3): bastion 공개 DNS 이름과 PermitOpen과 같은 RDS 주소. 비밀이 아니므로 String
+    # 접속 정보(6-2c-3, 6-2e-2): bastion 공개 DNS 이름·인스턴스 id, PermitOpen과 같은 읽기 복제본 주소(기본 없음), DB 이름. String
     condition = (
       length(aws_ssm_parameter.endpoint) == 1 &&
       aws_ssm_parameter.endpoint[0].name == "/ops/access/endpoint" &&
       aws_ssm_parameter.endpoint[0].type == "String" &&
       jsondecode(aws_ssm_parameter.endpoint[0].value) == {
-        bastion = aws_instance.bastion[0].public_dns
-        db = {
-          primary = "primary.test.ap-northeast-2.rds.amazonaws.com"
-          replica = "replica.test.ap-northeast-2.rds.amazonaws.com"
-        }
+        bastion     = aws_instance.bastion[0].public_dns
+        instance_id = aws_instance.bastion[0].id
+        db          = { replica = "replica.test.ap-northeast-2.rds.amazonaws.com" }
+        dbname      = "urldb"
       } &&
       output.endpoint_parameter_name == "/ops/access/endpoint"
     )
-    error_message = "bastion을 켜면 접속 정보 파라미터(bastion 공개 DNS 이름·PermitOpen과 같은 DB 주소)가 있어야 합니다."
+    error_message = "bastion을 켜면 접속 정보 파라미터(bastion 이름·인스턴스 id·PermitOpen과 같은 복제본 주소·DB 이름)가 있어야 하고 기본 주소는 없어야 합니다."
+  }
+  assert {
+    # 호스트 키(결정 3A): terraform은 빈 자리만 만들고 bastion이 부팅 때 덮어쓴다. 비밀이 아니므로 String
+    condition = (
+      length(aws_ssm_parameter.hostkey) == 1 &&
+      aws_ssm_parameter.hostkey[0].name == "/ops/access/hostkey" &&
+      aws_ssm_parameter.hostkey[0].type == "String" &&
+      jsondecode(aws_ssm_parameter.hostkey[0].value) == { hostkey = "", instance_id = "" } &&
+      output.hostkey_parameter_name == "/ops/access/hostkey"
+    )
+    error_message = "bastion을 켜면 호스트 키 파라미터(/ops/access/hostkey, 빈 자리)가 있어야 합니다."
+  }
+  assert {
+    # 호스트 키 쓰기는 지금 bastion 인스턴스의 자격으로만(옛 인스턴스에서 빼낸 자격으로 위조 못 함)
+    condition = jsondecode(aws_iam_role_policy.bastion_hostkey[0].policy).Statement == [{
+      Sid       = "PublishOwnHostKeyFromThisInstanceOnly"
+      Effect    = "Allow"
+      Action    = "ssm:PutParameter"
+      Resource  = "arn:aws:ssm:ap-northeast-2:123456789012:parameter/ops/access/hostkey"
+      Condition = { StringEquals = { "ec2:SourceInstanceARN" = aws_instance.bastion[0].arn } }
+    }]
+    error_message = "호스트 키 쓰기 정책은 /ops/access/hostkey 하나를 지금 bastion 인스턴스에서만 쓰게 해야 합니다."
   }
   assert {
     condition = (
@@ -460,12 +492,28 @@ run "bastion_on_is_locked_down" {
   }
   assert {
     condition = (
-      strcontains(output.bastion_user_data, "PermitOpen primary.test.ap-northeast-2.rds.amazonaws.com:5432 replica.test.ap-northeast-2.rds.amazonaws.com:5432") &&
-      strcontains(output.bastion_user_data, "ForceCommand /usr/sbin/nologin") &&
+      strcontains(output.bastion_user_data, "\n      PermitOpen replica.test.ap-northeast-2.rds.amazonaws.com:5432\n") &&
+      !strcontains(output.bastion_user_data, "primary.test.ap-northeast-2.rds.amazonaws.com") &&
+      strcontains(output.bastion_user_data, "\n      ForceCommand ops-access-token\n") &&
+      !strcontains(output.bastion_user_data, "/usr/sbin/nologin") &&
+      strcontains(output.bastion_user_data, "\n      HostKey /etc/ssh/ssh_host_ed25519_key\n") &&
       strcontains(output.bastion_user_data, "AllowGroups ops-access") &&
-      strcontains(output.bastion_user_data, "{\"core_sources\":[],\"group_id\":\"sg-0bastion0000000000\",\"region\":\"ap-northeast-2\"}")
+      strcontains(output.bastion_user_data, "{\"core_sources\":[],\"db_replica_host\":\"replica.test.ap-northeast-2.rds.amazonaws.com\",\"group_id\":\"sg-0bastion0000000000\",\"region\":\"ap-northeast-2\"}")
     )
-    error_message = "sshd는 RDS 5432 터널만 허용하고, 타이머 설정은 bastion SG를 가리켜야 합니다."
+    error_message = "sshd는 읽기 복제본 5432 터널만 허용하고(기본 주소 없음), 강제 명령은 토큰 스크립트, 호스트 키는 ed25519 하나, 타이머 설정은 bastion SG·복제본을 가리켜야 합니다."
+  }
+  assert {
+    # 6-2e-2: 토큰 스크립트는 로그인 셸 자리라 실행 가능(0755)해야 하고, 호스트 키 유닛은 부팅마다 돌며 실패하면 다시 돈다.
+    condition = (
+      strcontains(output.bastion_user_data, "- path: /opt/ops-access/db_token.py\n    owner: root:root\n    permissions: \"0755\"\n") &&
+      strcontains(output.bastion_user_data, "\n      #!/usr/bin/python3 -I\n") &&
+      strcontains(output.bastion_user_data, "FORCED = \"ops-access-token\"") &&
+      strcontains(output.bastion_user_data, "TOKEN_SHELL = \"/opt/ops-access/db_token.py\"") &&
+      strcontains(output.bastion_user_data, "ExecStart=/usr/bin/python3 -I /opt/ops-access/bastion_timer.py --config /etc/ops-access/config.json --publish-hostkey") &&
+      strcontains(output.bastion_user_data, "Restart=on-failure") &&
+      strcontains(output.bastion_user_data, "[systemctl, enable, --now, --no-block, ops-access-hostkey.service]")
+    )
+    error_message = "토큰 스크립트(0755, 로그인 셸)와 호스트 키 공개 유닛(부팅마다·실패하면 다시)이 user_data에 있어야 합니다."
   }
   assert {
     condition = alltrue([for line in [
@@ -481,6 +529,9 @@ run "bastion_on_is_locked_down" {
       "X11Forwarding no",
       "PermitTunnel no",
       "GatewayPorts no",
+      "MaxSessions 1",
+      "MemoryMax=256M",
+      "TasksMax=64",
     ] : strcontains(output.bastion_user_data, "\n      ${line}\n")])
     error_message = "sshd 잠금 설정 줄(비밀번호·TTY·전달 제한·키 파일 위치)이 모두 있어야 합니다."
   }
@@ -543,8 +594,14 @@ run "ops_exec_roles_are_pinned_to_one_workflow_each" {
         Action   = "ssm:GetParameter"
         Resource = "arn:aws:ssm:ap-northeast-2:123456789012:parameter/ops/access/endpoint"
       },
+      {
+        Sid      = "ReadBastionHostKey"
+        Effect   = "Allow"
+        Action   = "ssm:GetParameter"
+        Resource = "arn:aws:ssm:ap-northeast-2:123456789012:parameter/ops/access/hostkey"
+      },
     ], slice(jsondecode(aws_iam_role_policy.grant.policy).Statement, 11, 13))
-    error_message = "ops-exec access 역할은 IP·공개키 등록, 규칙 조회, 접속 정보 읽기뿐이어야 합니다(규칙 추가·IP 읽기 없음)."
+    error_message = "ops-exec access 역할은 IP·공개키 등록, 규칙 조회, 접속 정보·호스트 키 읽기뿐이어야 합니다(규칙 추가·IP 읽기 없음)."
   }
   assert {
     condition = jsondecode(aws_iam_role_policy.ops_exec_sweep.policy).Statement == concat([
@@ -716,7 +773,6 @@ run "rejects_bad_inputs" {
   command = plan
   variables {
     account_id            = "12345"
-    rds_hosts             = []
     bastion_instance_type = "t3.micro"
     db_subnet_ids         = ["sg-0a"]
     db_hosts              = { primary = "same.example", replica = "same.example" }
@@ -724,6 +780,29 @@ run "rejects_bad_inputs" {
     db_name               = "UrlDb"
     db_admin_user         = "op_admin"
   }
-  expect_failures = [var.account_id, var.rds_hosts, var.bastion_instance_type, var.db_subnet_ids, var.db_hosts,
+  expect_failures = [var.account_id, var.bastion_instance_type, var.db_subnet_ids, var.db_hosts,
   var.db_resource_ids, var.db_name, var.db_admin_user]
+}
+
+run "only_the_bastion_signs_request_db_users_on_the_replica" {
+  assert {
+    # 요청 DB 사용자(op_)로 IAM 로그인할 수 있는 역할은 bastion뿐이고, 그것도 복제본 자원 하나다(기본·관리 계정 없음).
+    condition = (
+      length([for p in [aws_iam_role_policy.grant.policy, aws_iam_role_policy.schedule.policy, aws_iam_role_policy.apply.policy,
+        aws_iam_role_policy.ops_exec_access.policy, aws_iam_role_policy.ops_exec_sweep.policy, aws_iam_role_policy.db.policy] :
+      p if strcontains(p, "/op_")]) == 0 &&
+      length(regexall("rds-db:connect", aws_iam_role_policy.bastion.policy)) == 1 &&
+      !strcontains(aws_iam_role_policy.bastion.policy, "db-PRIMARY0TEST") &&
+      !strcontains(aws_iam_role_policy.bastion.policy, "ops_access_admin")
+    )
+    error_message = "op_ DB 사용자 IAM 로그인은 bastion 역할만, 읽기 복제본에만 있어야 합니다."
+  }
+}
+
+run "rejects_db_hosts_that_are_not_rds_names" {
+  command = plan
+  variables {
+    db_hosts = { primary = "primary.test.ap-northeast-2.rds.amazonaws.com", replica = "169.254.169.254" }
+  }
+  expect_failures = [var.db_hosts]
 }

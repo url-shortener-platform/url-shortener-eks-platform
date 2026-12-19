@@ -67,6 +67,13 @@ resource "aws_iam_role_policy" "ops_exec_access" {
         Action   = "ssm:GetParameter"
         Resource = "${local.param_arn}${local.endpoint_param_name}"
       },
+      {
+        # bastion이 부팅 때 쓴 공개 호스트 키(6-2e-2, 결정 3A). 접속 안내에 known_hosts 줄·지문으로 싣는다(6-2e-3). 이 파라미터 하나만.
+        Sid      = "ReadBastionHostKey"
+        Effect   = "Allow"
+        Action   = "ssm:GetParameter"
+        Resource = "${local.param_arn}${local.hostkey_param_name}"
+      },
     ], local.guard_statements)
   })
 }
