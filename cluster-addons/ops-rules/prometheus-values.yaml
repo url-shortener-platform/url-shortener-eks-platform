@@ -1,0 +1,8 @@
+# kube-prometheus-stack 앱의 두 번째 값 파일(cluster-addons/prometheus/application.yaml valueFiles).
+# ../prometheus/values.yaml은 wf03 생성기가 legacy-values.yaml에서 만든 결과와 같아야 해서(wf03 시험) 그 파일은 건드리지 않는다.
+# 결정 ㉣: 이 Prometheus가 Alertmanager로 보내는 모든 알람에 클러스터 이름표를 붙인다. 규칙에 이미 있으면 규칙 값이 남는다.
+# 값은 앱 차트 prod 값(monitoring.aiOps.clusterId)·I7·I8 규칙과 같은 urlshortener다.
+prometheus:
+  prometheusSpec:
+    externalLabels:
+      cluster_id: urlshortener

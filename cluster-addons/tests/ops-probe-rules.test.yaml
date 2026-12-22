@@ -1,0 +1,58 @@
+# promtool test rules: 합성 요청 실패(ops-probe). rule_files는 test_ops_eks_addons.py가 같은 임시 폴더에 푼다.
+rule_files:
+  - ops-probe-rules.yaml
+evaluation_interval: 30s
+tests:
+  # 정상: 둘 다 성공
+  - interval: 30s
+    input_series:
+      - series: 'probe_success{job="ops-probe", namespace="monitoring", pod="a"}'
+        values: '1x60'
+      - series: 'probe_success{job="ops-probe", namespace="monitoring", pod="b"}'
+        values: '1x60'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: OpsProbeFailing
+        exp_alerts: []
+  # 파드 하나의 기록이 없어도 나머지가 성공하면 정상
+  - interval: 30s
+    input_series:
+      - series: 'probe_success{job="ops-probe", namespace="monitoring", pod="a"}'
+        values: '1x60'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: OpsProbeFailing
+        exp_alerts: []
+  # 계속 실패: 10분 전에는 없고 그 뒤 발화
+  - interval: 30s
+    input_series:
+      - series: 'probe_success{job="ops-probe", namespace="monitoring", pod="a"}'
+        values: '0x60'
+      - series: 'probe_success{job="ops-probe", namespace="monitoring", pod="b"}'
+        values: '0x60'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: OpsProbeFailing
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: OpsProbeFailing
+        exp_alerts: &fired
+          - exp_labels:
+              cluster_id: urlshortener
+              environment: production
+              namespace: monitoring
+              service: ops-probe
+              workload: ops-probe
+              severity: warning
+            exp_annotations:
+              summary: "api 합성 요청이 10분 넘게 실패하거나 기록이 없음"
+              description: "앱이 정상이면 확인 경로 고장입니다. ops-probe 파드, 두 NetworkPolicy, ServiceMonitor를 확인하세요. 고칠 때까지 api 재시작의 복구 확인이 실패로 끝납니다."
+  # 기록이 아예 없음
+  - interval: 30s
+    input_series:
+      - series: 'probe_success{job="other", namespace="monitoring"}'
+        values: '1x60'
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: OpsProbeFailing
+        exp_alerts: *fired

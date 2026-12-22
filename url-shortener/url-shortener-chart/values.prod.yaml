@@ -60,7 +60,7 @@ redis:
 # --- ServiceMonitor 설정 ────────────────────────────────────────
 serviceMonitor:
   enabled: true
-# API Pod는 Traefik·Prometheus와 필요한 데이터 저장소에만 통신을 허용
+# API Pod는 Traefik·Prometheus·복구 확인 파드(ops-probe)와 필요한 데이터 저장소에만 통신을 허용
 # RDS는 VPC CIDR의 5432 포트로 허용하고, 클러스터 내부 Redis는
 # values.yaml의 Service selector와 일치하는 Pod selector로만 허용한다.
 networkPolicy:
@@ -71,6 +71,8 @@ networkPolicy:
 
 # 실제 등록 대상의 서비스 경보만 읽기 전용 조사 수신기로 전달한다.
 monitoring:
+  # cluster-addons/ops-probe: 파드 2개 × 4초마다 1건
+  syntheticRps: 0.5
   aiOps:
     enabled: true
     clusterId: urlshortener

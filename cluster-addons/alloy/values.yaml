@@ -1,0 +1,56 @@
+# EKS Alloy 값(ops-agent 6단계-3d). lab(ops-agent target/alloy-values.yaml, 차트 1.16.0)과 같은 수집 설정이고 다음만 다르다.
+# - RBAC를 url-shortener 네임스페이스의 pods·pods/log 읽기로 좁힌다. 차트 기본은 클러스터 전체 Secret·ConfigMap 읽기를
+#   포함하지만, 이 수집 설정(discovery.kubernetes role=pod + loki.source.kubernetes)에는 필요 없다.
+# - 메모리 상한을 둔다.
+# 노드 디렉터리(hostPath) 연결은 없다. 이름 필드 가리기(설계 I2)는 원인 분석 단계에서 더한다.
+controller:
+  type: deployment
+  replicas: 1
+rbac:
+  create: true
+  namespaces: [url-shortener]
+  rules:
+    - apiGroups: [""]
+      resources: [pods, pods/log]
+      verbs: [get, list, watch]
+  clusterRules: []
+alloy:
+  resources:
+    requests: {cpu: 20m, memory: 64Mi}
+    limits: {memory: 512Mi}
+  configMap:
+    content: |
+      discovery.kubernetes "pods" {
+        role = "pod"
+        namespaces {
+          names = ["url-shortener"]
+        }
+      }
+      discovery.relabel "pods" {
+        targets = discovery.kubernetes.pods.targets
+        rule {
+          source_labels = ["__meta_kubernetes_namespace"]
+          target_label  = "namespace"
+        }
+        rule {
+          source_labels = ["__meta_kubernetes_pod_name"]
+          target_label  = "pod"
+        }
+        rule {
+          source_labels = ["__meta_kubernetes_pod_container_name"]
+          target_label  = "container"
+        }
+        rule {
+          source_labels = ["__meta_kubernetes_pod_label_app_kubernetes_io_name"]
+          target_label  = "app"
+        }
+      }
+      loki.source.kubernetes "pods" {
+        targets    = discovery.relabel.pods.output
+        forward_to = [loki.write.local.receiver]
+      }
+      loki.write "local" {
+        endpoint {
+          url = "http://loki.monitoring.svc.cluster.local:3100/loki/api/v1/push"
+        }
+      }

@@ -1,0 +1,29 @@
+# ops-agent 6단계-3g: prod api 복구 확인용 합성 요청(blackbox exporter).
+# prod 앱의 NetworkPolicy는 Traefik·Prometheus·smoke-test만 받아서, 클러스터 밖(ops-exec 검증 job)에서 보내는 확인 요청은 막힌다.
+# 제어면 대역이나 공개 주소를 여는 대신, 클러스터 안 파드가 계속 요청하고 Prometheus가 결과(probe_success)를 모은다.
+# ops-exec 검증(scripts/opsverify.py)은 그 지표만 읽는다.
+# 설치: kubectl apply -f cluster-addons/ops-probe/application.yaml (kube-prometheus-stack 뒤, CRD가 있어야 함)
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: ops-probe
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/url-shortener-platform/url-shortener-eks-platform.git
+    targetRevision: main
+    path: cluster-addons/ops-probe/manifests
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: monitoring
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    retry:
+      limit: 10
+      backoff:
+        duration: 10s
+        factor: 2
+        maxDuration: 3m
