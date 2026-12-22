@@ -131,3 +131,10 @@ output "access_ops_exec_role_arns" {
   description = "ops-exec 역할(access: ops-access.yml, sweep: ops-sweep.yml). ops-exec 저장소 변수에 넣는다(6-2c)"
   value       = module.access.ops_exec_role_arns
 }
+
+# 6단계-3d: EKS 접근 역할 3개(이름 고정). ops-hermes-eks-read는 사용자가 세션 0에서
+# ~/.local/share/ops-agent/aws/hermes-eks-role.arn에 둔다(ops-power.py up). 나머지 둘은 ops-exec 저장소 변수(6-3g).
+output "ops_eks_role_arns" {
+  description = "EKS 접근 역할 ARN(이름 → ARN). IAM 정책 0개, 권한은 접근 항목의 kubernetes_groups → RBAC만"
+  value       = { for name, role in aws_iam_role.eks_ops : name => role.arn }
+}

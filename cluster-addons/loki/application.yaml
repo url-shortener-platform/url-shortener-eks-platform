@@ -1,0 +1,36 @@
+# ops-agent 6단계-3d: EKS Loki(단일 바이너리). Hermes 읽기·prod 복구 검증이 services/proxy loki:3100으로 읽는다.
+# 차트 버전은 lab(ops-agent bin/target-up.sh)과 같은 7.7.0이다. Argo 앱 이름 loki가 릴리스 이름이 되어
+# 서비스·StatefulSet 이름이 loki, PVC가 storage-loki-0이 된다(RBAC·I7 규칙이 이 이름을 쓴다).
+# 설치: kubectl apply -f cluster-addons/loki/application.yaml (storage 앱 뒤)
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: loki
+  namespace: argocd
+spec:
+  project: default
+  sources:
+    - repoURL: https://grafana.github.io/helm-charts
+      chart: loki
+      targetRevision: 7.7.0
+      helm:
+        valueFiles:
+          - $values/cluster-addons/loki/values.yaml
+    - repoURL: https://github.com/url-shortener-platform/url-shortener-eks-platform.git
+      targetRevision: main
+      ref: values
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: monitoring
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+    retry:
+      limit: 10
+      backoff:
+        duration: 10s
+        factor: 2
+        maxDuration: 3m

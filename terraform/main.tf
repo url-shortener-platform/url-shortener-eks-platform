@@ -371,10 +371,22 @@ module "eks" {
     "karpenter.sh/discovery" = var.project_name
   }
 
-  # WF11(2026-11-28): AI 정상 판정은 API 서버 pods/proxy로 격리 lab의 lab-api:8000을 읽는다.
-  # 제어 평면 SG는 기본적으로 webhook·kubelet 포트만 허용되므로 8000/tcp만 추가한다.
-  # Pod 단위 접근은 lab NetworkPolicy가 API 서버 endpoint로만 계속 제한한다.
+  # 노드 SG 추가 규칙은 아래 locals에 있다(terraform/tests/eks_access.tftest.hcl이 모양을 고정한다).
+  node_security_group_additional_rules = local.node_security_group_additional_rules
+
+  # AWS Console에서 EKS 클러스터 리소스의 이름 표시용
+  tags = {
+    Name = "${var.project_name}-eks"
+  }
+}
+
+# 노드 SG 추가 규칙. API 서버의 services/proxy·pods/proxy는 제어 평면(클러스터 SG)이 파드 포트로 직접 붙으므로,
+# 그 포트만 클러스터 SG에서 연다. 출처는 모두 클러스터 SG다(CIDR 규칙 0개, 0.0.0.0/0 없음).
+locals {
   node_security_group_additional_rules = {
+    # WF11(2026-11-28): AI 정상 판정은 API 서버 pods/proxy로 격리 lab의 lab-api:8000을 읽는다.
+    # 제어 평면 SG는 기본적으로 webhook·kubelet 포트만 허용되므로 8000/tcp만 추가한다.
+    # Pod 단위 접근은 lab NetworkPolicy가 API 서버 endpoint로만 계속 제한한다.
     cluster_api_to_lab_api = {
       description                   = "Cluster API to lab-api 8000/tcp (pods/proxy healthy judgment)"
       protocol                      = "tcp"
@@ -383,10 +395,32 @@ module "eks" {
       type                          = "ingress"
       source_cluster_security_group = true
     }
-  }
 
-  # AWS Console에서 EKS 클러스터 리소스의 이름 표시용
-  tags = {
-    Name = "${var.project_name}-eks"
+    # ops-agent 6단계-3d(결정 ㉡): Hermes 읽기·prod 검증 job이 monitoring의 세 서비스를 services/proxy(get)로 읽는다.
+    # 어느 서비스·포트를 읽을 수 있는지는 cluster-addons/ops-access RBAC(resourceNames)가 정한다. 여기서는 길만 연다.
+    cluster_api_to_prometheus = {
+      description                   = "Cluster API to Prometheus 9090/tcp (ops services/proxy read)"
+      protocol                      = "tcp"
+      from_port                     = 9090
+      to_port                       = 9090
+      type                          = "ingress"
+      source_cluster_security_group = true
+    }
+    cluster_api_to_alertmanager = {
+      description                   = "Cluster API to Alertmanager 9093/tcp (ops services/proxy read)"
+      protocol                      = "tcp"
+      from_port                     = 9093
+      to_port                       = 9093
+      type                          = "ingress"
+      source_cluster_security_group = true
+    }
+    cluster_api_to_loki_gateway = {
+      description                   = "Cluster API to Loki read-only gateway 8080/tcp (ops services/proxy read)"
+      protocol                      = "tcp"
+      from_port                     = 8080
+      to_port                       = 8080
+      type                          = "ingress"
+      source_cluster_security_group = true
+    }
   }
 }

@@ -1,0 +1,107 @@
+# promtool test rules: I7·I8(ops-agent 6단계-3d). rule_files는 test_ops_eks_addons.py가 PrometheusRule의 spec을
+# 같은 임시 폴더에 풀어 둔 파일이다(이 파일만으로는 돌지 않는다). 평가 주기는 규칙 그룹의 30초다.
+rule_files:
+  - ops-eks-rules.yaml
+evaluation_interval: 30s
+tests:
+  # I8: 94%가 계속되면 3분 뒤 발화, 그 전에는 없음. 89%·다른 파드·컨테이너 계열(container!="")은 발화하지 않음.
+  - interval: 30s
+    input_series:
+      - series: 'container_memory_working_set_bytes{namespace="url-shortener", pod="url-shortener-api-7f9c-abcde", container=""}'
+        values: '94x20'
+      - series: 'container_memory_working_set_bytes{namespace="url-shortener", pod="url-shortener-api-7f9c-abcde", container="api"}'
+        values: '99x20'
+      - series: 'kube_pod_container_resource_limits{namespace="url-shortener", pod="url-shortener-api-7f9c-abcde", container="api", resource="memory"}'
+        values: '100x20'
+      - series: 'container_memory_working_set_bytes{namespace="url-shortener", pod="url-shortener-api-7f9c-fghij", container=""}'
+        values: '89x20'
+      - series: 'kube_pod_container_resource_limits{namespace="url-shortener", pod="url-shortener-api-7f9c-fghij", container="api", resource="memory"}'
+        values: '100x20'
+      - series: 'container_memory_working_set_bytes{namespace="url-shortener", pod="url-shortener-postgres-0", container=""}'
+        values: '99x20'
+      - series: 'kube_pod_container_resource_limits{namespace="url-shortener", pod="url-shortener-postgres-0", container="postgres", resource="memory"}'
+        values: '100x20'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: OpsApiMemoryHigh
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: OpsApiMemoryHigh
+        exp_alerts:
+          - exp_labels:
+              namespace: url-shortener
+              pod: url-shortener-api-7f9c-abcde
+              ai_ops: enabled
+              cluster_id: urlshortener
+              environment: production
+              service: url-shortener-svc
+              workload: url-shortener-api
+              target: api
+              severity: warning
+            exp_annotations:
+              summary: "api 메모리가 한도의 90%를 넘음 (94%)"
+              description: "파드 url-shortener-api-7f9c-abcde의 메모리 사용(working set)이 한도의 90%를 3분 넘게 넘었습니다."
+
+  # I8: 3분이 차기 전에 90% 아래로 내려가면 발화하지 않음(for 3m).
+  - interval: 30s
+    input_series:
+      - series: 'container_memory_working_set_bytes{namespace="url-shortener", pod="url-shortener-api-7f9c-abcde", container=""}'
+        values: '95x4 80x15'
+      - series: 'kube_pod_container_resource_limits{namespace="url-shortener", pod="url-shortener-api-7f9c-abcde", container="api", resource="memory"}'
+        values: '100x20'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: OpsApiMemoryHigh
+        exp_alerts: []
+
+  # I7: Loki PVC 86%가 계속되면 5분 뒤 발화, 4분에는 없음. 84%인 다른 Loki 복제본·90%인 Prometheus PVC는 발화하지 않음.
+  # 같은 PVC를 두 kubelet 수집 대상이 내도 max로 하나가 된다.
+  - interval: 30s
+    input_series:
+      - series: 'kubelet_volume_stats_used_bytes{namespace="monitoring", persistentvolumeclaim="storage-loki-0", instance="a"}'
+        values: '86x20'
+      - series: 'kubelet_volume_stats_used_bytes{namespace="monitoring", persistentvolumeclaim="storage-loki-0", instance="b"}'
+        values: '86x20'
+      - series: 'kubelet_volume_stats_capacity_bytes{namespace="monitoring", persistentvolumeclaim="storage-loki-0", instance="a"}'
+        values: '100x20'
+      - series: 'kubelet_volume_stats_capacity_bytes{namespace="monitoring", persistentvolumeclaim="storage-loki-0", instance="b"}'
+        values: '100x20'
+      - series: 'kubelet_volume_stats_used_bytes{namespace="monitoring", persistentvolumeclaim="storage-loki-1"}'
+        values: '84x20'
+      - series: 'kubelet_volume_stats_capacity_bytes{namespace="monitoring", persistentvolumeclaim="storage-loki-1"}'
+        values: '100x20'
+      - series: 'kubelet_volume_stats_used_bytes{namespace="monitoring", persistentvolumeclaim="prometheus-kube-prometheus-stack-prometheus-db-prometheus-kube-prometheus-stack-prometheus-0"}'
+        values: '90x20'
+      - series: 'kubelet_volume_stats_capacity_bytes{namespace="monitoring", persistentvolumeclaim="prometheus-kube-prometheus-stack-prometheus-db-prometheus-kube-prometheus-stack-prometheus-0"}'
+        values: '100x20'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: OpsVolumeUsageHigh
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: OpsVolumeUsageHigh
+        exp_alerts:
+          - exp_labels:
+              namespace: monitoring
+              persistentvolumeclaim: storage-loki-0
+              ai_ops: enabled
+              cluster_id: urlshortener
+              environment: production
+              service: loki
+              workload: loki
+              severity: warning
+            exp_annotations:
+              summary: "Loki 볼륨 사용률이 85%를 넘음 (86%)"
+              description: "PVC storage-loki-0의 사용률이 5분 넘게 85%를 넘었습니다."
+
+  # I7: 정확히 85%는 발화하지 않음(> 0.85).
+  - interval: 30s
+    input_series:
+      - series: 'kubelet_volume_stats_used_bytes{namespace="monitoring", persistentvolumeclaim="storage-loki-0"}'
+        values: '85x20'
+      - series: 'kubelet_volume_stats_capacity_bytes{namespace="monitoring", persistentvolumeclaim="storage-loki-0"}'
+        values: '100x20'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: OpsVolumeUsageHigh
+        exp_alerts: []
