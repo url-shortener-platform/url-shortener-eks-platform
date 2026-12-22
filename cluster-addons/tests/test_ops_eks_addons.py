@@ -429,12 +429,20 @@ class TerraformAccessBoundaryTest(unittest.TestCase):
         self.assertNotIn("policy_associations", files["eks_access.tf"])
         self.assertNotIn("aws_eks_access_policy_association", files["eks_access.tf"].split("locals {", 1)[1])
 
-    def test_no_iam_policy_resource_targets_ops_roles(self):
-        pat = re.compile(r'resource\s+"(aws_iam_role_policy|aws_iam_role_policy_attachment|aws_iam_policy_attachment)"\s+"\w+"\s*\{(.*?)\n\}', re.S)
-        for f, t in tf_text().items():
-            for kind, body in pat.findall(t):
-                for needle in ("aws_iam_role.eks_ops", "ops-hermes-eks-read", "ops-exec-eks-act", "ops-exec-eks-verify"):
-                    self.assertNotIn(needle, body, f"{f}의 {kind}가 EKS 접근 역할에 정책을 붙인다")
+    def test_only_describe_policy_targets_ops_roles(self):
+        """EKS 접근 역할에 붙는 IAM 정책 자원은 조치·검증 역할의 이 클러스터 DescribeCluster 하나뿐(6-3g). Hermes 역할은 0개."""
+        pat = re.compile(r'resource\s+"(aws_iam_role_policy|aws_iam_role_policy_attachment|aws_iam_policy_attachment)"\s+"(\w+)"\s*\{(.*?)\n\}', re.S)
+        hits = [(f, kind, name, body) for f, t in tf_text().items() for kind, name, body in pat.findall(t)
+                if any(n in body for n in ("aws_iam_role.eks_ops", "ops-hermes-eks-read", "ops-exec-eks-act", "ops-exec-eks-verify"))]
+        self.assertEqual([h[:3] for h in hits], [("eks_access.tf", "aws_iam_role_policy", "eks_ops_describe")])
+        body = hits[0][3]
+        self.assertIn("for_each = local.ops_exec_prod_workflows\n", body)
+        self.assertEqual(re.findall(r'Action\s*=\s*(.*)', body), ['"eks:DescribeCluster"'])
+        self.assertEqual(re.findall(r'Resource\s*=\s*(.*)', body), ["module.eks.cluster_arn"])
+        workflows = tf_text()["eks_access.tf"].split("ops_exec_prod_workflows = {", 1)[1].split("}", 1)[0]
+        self.assertEqual(dict(re.findall(r'"([^"]+)"\s*=\s*"([^"]+)"', workflows)),
+                         {"ops-exec-eks-act": ".github/workflows/ops-run-prod-act.yml",
+                          "ops-exec-eks-verify": ".github/workflows/ops-run-prod-read.yml"}, "역할마다 다른 워크플로 파일")
 
     def test_access_entry_replaced_with_role(self):
         t = tf_text()["eks_access.tf"]

@@ -113,6 +113,11 @@ override_resource {
   values = { arn = "arn:aws:iam::123456789012:policy/ops-eks-access-deny-all-boundary" }
 }
 
+override_resource {
+  target = aws_iam_policy.eks_ops_describe_only
+  values = { arn = "arn:aws:iam::123456789012:policy/ops-eks-access-describe-only-boundary" }
+}
+
 # 로컬 terraform.tfvars(gitignore)가 있어도 시험 값이 이기도록 쓰는 변수를 모두 여기서 정한다.
 variables {
   aws_region                      = "ap-northeast-2"
@@ -163,7 +168,7 @@ run "node_sg_rules" {
   }
 }
 
-run "roles_trust_and_no_iam_policy" {
+run "roles_trust_and_minimal_iam" {
   command = apply
 
   assert {
@@ -194,9 +199,12 @@ run "roles_trust_and_no_iam_policy" {
     error_message = "Hermes 읽기 역할 신뢰는 관리자 주체 하나·AssumeRole·세션 이름 ops-hermes-*뿐이어야 한다"
   }
 
-  # prod 조치·검증: ops-exec main의 ops-run-prod.yml@main에서 돈 job만
+  # prod 조치·검증: ops-exec main의 역할별 재사용 워크플로@main에서 돈 job만(파일이 서로 다르다, 6-3g)
   assert {
-    condition = alltrue([for k in ["ops-exec-eks-act", "ops-exec-eks-verify"] :
+    condition = alltrue([for k, workflow in {
+      "ops-exec-eks-act"    = "ops-run-prod-act.yml"
+      "ops-exec-eks-verify" = "ops-run-prod-read.yml"
+      } :
       jsondecode(aws_iam_role.eks_ops[k].assume_role_policy) == {
         Version = "2012-10-17"
         Statement = [{
@@ -210,13 +218,13 @@ run "roles_trust_and_no_iam_policy" {
               "token.actions.githubusercontent.com:aud"              = "sts.amazonaws.com"
               "token.actions.githubusercontent.com:repository_id"    = "1482064642"
               "token.actions.githubusercontent.com:ref"              = "refs/heads/main"
-              "token.actions.githubusercontent.com:job_workflow_ref" = "url-shortener-platform/ops-exec/.github/workflows/ops-run-prod.yml@refs/heads/main"
+              "token.actions.githubusercontent.com:job_workflow_ref" = "url-shortener-platform/ops-exec/.github/workflows/${workflow}@refs/heads/main"
             }
           }
         }]
       }
     ])
-    error_message = "조치·검증 역할 신뢰는 ops-exec main sub + ops-run-prod.yml@main job_workflow_ref로 정확히 고정돼야 한다"
+    error_message = "조치·검증 역할 신뢰는 ops-exec main sub + 역할마다 다른 파일@main job_workflow_ref로 정확히 고정돼야 한다"
   }
   assert {
     condition     = alltrue([for k in ["ops-exec-eks-act", "ops-exec-eks-verify"] : aws_iam_role.eks_ops[k].max_session_duration == 3600])
@@ -227,27 +235,55 @@ run "roles_trust_and_no_iam_policy" {
     error_message = "신뢰 조건에 와일드카드는 Hermes 세션 이름 접두어 하나만 허용"
   }
 
-  # 권한 경계: 세 역할 모두 Deny * 하나뿐인 정책
+  # 권한 경계: Hermes는 Deny * 하나뿐인 정책, 조치·검증은 이 클러스터 DescribeCluster 하나만 뺀 거부
   assert {
-    condition = alltrue([for r in values(aws_iam_role.eks_ops) :
-    r.permissions_boundary == "arn:aws:iam::123456789012:policy/ops-eks-access-deny-all-boundary"])
-    error_message = "세 역할 모두 Deny * 권한 경계를 달아야 한다"
+    condition = { for k, r in aws_iam_role.eks_ops : k => r.permissions_boundary } == {
+      "ops-hermes-eks-read" = "arn:aws:iam::123456789012:policy/ops-eks-access-deny-all-boundary"
+      "ops-exec-eks-act"    = "arn:aws:iam::123456789012:policy/ops-eks-access-describe-only-boundary"
+      "ops-exec-eks-verify" = "arn:aws:iam::123456789012:policy/ops-eks-access-describe-only-boundary"
+    }
+    error_message = "Hermes 역할은 Deny * 경계, 조치·검증 역할은 describe-only 경계를 달아야 한다"
+  }
+  assert {
+    condition = jsondecode(aws_iam_policy.eks_ops_describe_only.policy) == {
+      Version = "2012-10-17"
+      Statement = [
+        { Sid = "DescribeThisCluster", Effect = "Allow", Action = "eks:DescribeCluster", Resource = "arn:aws:eks:ap-northeast-2:123456789012:cluster/urlshortener" },
+        { Sid = "DenyEveryOtherAction", Effect = "Deny", NotAction = "eks:DescribeCluster", Resource = "*" },
+        { Sid = "DenyEveryOtherCluster", Effect = "Deny", Action = "eks:DescribeCluster", NotResource = "arn:aws:eks:ap-northeast-2:123456789012:cluster/urlshortener" },
+      ]
+    }
+    error_message = "조치·검증 경계는 이 클러스터 DescribeCluster 하나만 허용하고 나머지는 모두 거부해야 한다"
   }
   assert {
     condition = jsondecode(aws_iam_policy.eks_ops_deny_all.policy) == {
       Version   = "2012-10-17"
       Statement = [{ Sid = "DenyEverything", Effect = "Deny", Action = "*", Resource = "*" }]
     }
-    error_message = "권한 경계는 모든 동작 거부 하나뿐이어야 한다(Allow 0)"
+    error_message = "Hermes 권한 경계는 모든 동작 거부 하나뿐이어야 한다(Allow 0)"
   }
 
-  # IAM 권한 정책 0개: 인라인·관리 정책 모두 빈 목록으로 강제
+  # IAM 권한 정책: Hermes 0개, 조치·검증은 describe-this-cluster 하나. 관리 정책은 셋 다 빈 목록으로 강제
   assert {
-    condition = alltrue([for k, r in aws_iam_role.eks_ops :
-      length(aws_iam_role_policies_exclusive.eks_ops[k].policy_names) == 0 &&
-      aws_iam_role_policies_exclusive.eks_ops[k].role_name == r.name
+    condition = length(aws_iam_role_policies_exclusive.eks_ops) == 3 && alltrue([for k, e in aws_iam_role_policies_exclusive.eks_ops :
+      e.role_name == k && join(",", sort(tolist(e.policy_names))) == (k == "ops-hermes-eks-read" ? "" : "describe-this-cluster")
     ])
-    error_message = "세 역할의 인라인 정책은 0개(exclusive 빈 목록)"
+    error_message = "인라인 정책은 Hermes 0개, 조치·검증은 describe-this-cluster 하나로 강제돼야 한다"
+  }
+  assert {
+    condition = sort(keys(aws_iam_role_policy.eks_ops_describe)) == tolist(["ops-exec-eks-act", "ops-exec-eks-verify"]) && alltrue([
+      for k, p in aws_iam_role_policy.eks_ops_describe :
+      p.role == k && jsondecode(p.policy) == {
+        Version = "2012-10-17"
+        Statement = [{
+          Sid      = "DescribeThisCluster"
+          Effect   = "Allow"
+          Action   = "eks:DescribeCluster"
+          Resource = "arn:aws:eks:ap-northeast-2:123456789012:cluster/urlshortener"
+        }]
+      }
+    ])
+    error_message = "조치·검증 역할의 IAM 권한은 이 클러스터 하나의 eks:DescribeCluster뿐이어야 한다"
   }
   assert {
     condition = alltrue([for k, r in aws_iam_role.eks_ops :

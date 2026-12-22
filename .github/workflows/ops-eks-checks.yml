@@ -61,7 +61,7 @@ jobs:
         with:
           terraform_version: 1.14.7
           terraform_wrapper: false
-      - name: 핵심 root 가짜 provider 시험(노드 SG 규칙·역할 신뢰·IAM 정책 0·접근 항목 그룹, AWS 접속 없음)
+      - name: 핵심 root 가짜 provider 시험(노드 SG 규칙·역할 신뢰·IAM 권한·접근 항목 그룹, AWS 접속 없음)
         working-directory: terraform
         run: |
           terraform init -backend=false -lockfile=readonly -input=false

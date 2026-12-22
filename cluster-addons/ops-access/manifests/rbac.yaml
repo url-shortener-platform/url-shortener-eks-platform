@@ -1,6 +1,6 @@
 # EKS 접근 RBAC(ops-agent 6단계-3d). lab(ops-agent target/ops-read-rbac.yaml·ops-runner-rbac.yaml)과 같은 모양이고,
 # 주체만 ServiceAccount 대신 EKS 접근 항목의 Kubernetes 그룹이다(접근 항목에는 관리 접근 정책 0개, 6-3a ②).
-#   ops-agent-read: Hermes 읽기(ops-hermes-eks-read)·prod 복구 검증(ops-exec-eks-verify)
+#   ops-agent-read: Hermes 읽기(ops-hermes-eks-read)·prod 시작 전 확인과 복구 검증(ops-exec-eks-verify)
 #   ops-exec-act:   prod 조치(ops-exec-eks-act) — url-shortener-api 재시작 하나
 # 지키는 것(cluster-addons/tests/test_ops_eks_addons.py가 확인):
 # - Secret·ConfigMap은 어느 그룹도 읽지 못한다(비밀값·설정이 섞일 수 있음).
