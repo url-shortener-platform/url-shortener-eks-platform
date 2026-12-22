@@ -1,0 +1,234 @@
+# EKS 접근 RBAC(ops-agent 6단계-3d). lab(ops-agent target/ops-read-rbac.yaml·ops-runner-rbac.yaml)과 같은 모양이고,
+# 주체만 ServiceAccount 대신 EKS 접근 항목의 Kubernetes 그룹이다(접근 항목에는 관리 접근 정책 0개, 6-3a ②).
+#   ops-agent-read: Hermes 읽기(ops-hermes-eks-read)·prod 시작 전 확인과 복구 검증(ops-exec-eks-verify)
+#   ops-exec-act:   prod 조치(ops-exec-eks-act) — url-shortener-api 재시작 하나
+# 지키는 것(cluster-addons/tests/test_ops_eks_addons.py가 확인):
+# - Secret·ConfigMap은 어느 그룹도 읽지 못한다(비밀값·설정이 섞일 수 있음).
+# - 서비스 프록시는 get만, resourceNames(서비스:포트)로 고정한다. 프록시 POST는 RBAC 동사 create라 silence를 만들거나
+#   지울 수 없다(6-3a ⑧). 프록시 경로(어느 URL을 읽는지)는 RBAC로 못 막으므로 툴이 고정 목록으로 막는다(6-3f).
+# - 쓰기는 ops-exec-act의 Deployment url-shortener-api patch 하나뿐이다(삭제·생성 없음). patch는 RBAC로 내용을 못 좁히므로
+#   act-restart-only.yaml의 ValidatingAdmissionPolicy가 재시작 표시(파드 템플릿 주석 두 개)만 바꾸게 한다
+#   (이미지·명령·볼륨·서비스 계정·replicas·라벨 변경은 거부).
+# - 파드 로그(pods/log)는 Hermes 읽기 툴이 여는 네임스페이스(url-shortener·monitoring·kube-system)에서만 읽는다.
+#   argocd 등 다른 네임스페이스 로그에는 토큰이 섞일 수 있다.
+# 서비스 이름은 Argo 앱 이름이 릴리스 이름이 되는 kube-prometheus-stack(83.7.0)·loki(7.7.0) 렌더 결과다.
+# Loki는 본체(loki:3100)가 아니라 조회 경로 GET만 넘기는 읽기 전용 gateway(loki-gateway:80)로만 연다(loki/values.yaml).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: ops-agent-read
+  labels:
+    app.kubernetes.io/part-of: ops-agent
+rules:
+  - apiGroups: [""]
+    resources: [pods, events, services, endpoints, nodes, namespaces, persistentvolumeclaims]
+    verbs: [get, list]
+  - apiGroups: [apps]
+    resources: [deployments, replicasets, statefulsets, daemonsets]
+    verbs: [get, list]
+  - apiGroups: [batch]
+    resources: [jobs, cronjobs]
+    verbs: [get, list]
+  - apiGroups: [events.k8s.io]
+    resources: [events]
+    verbs: [get, list]
+  - apiGroups: [monitoring.coreos.com]
+    resources: [prometheusrules, servicemonitors]
+    verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: ops-agent-read
+  labels:
+    app.kubernetes.io/part-of: ops-agent
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: ops-agent-read
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: ops-agent-read
+---
+# 파드 로그: url-shortener
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ops-agent-read-logs
+  namespace: url-shortener
+  labels:
+    app.kubernetes.io/part-of: ops-agent
+rules:
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ops-agent-read-logs
+  namespace: url-shortener
+  labels:
+    app.kubernetes.io/part-of: ops-agent
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ops-agent-read-logs
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: ops-agent-read
+---
+# 파드 로그: monitoring
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ops-agent-read-logs
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/part-of: ops-agent
+rules:
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ops-agent-read-logs
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/part-of: ops-agent
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ops-agent-read-logs
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: ops-agent-read
+---
+# 파드 로그: kube-system
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ops-agent-read-logs
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/part-of: ops-agent
+rules:
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ops-agent-read-logs
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/part-of: ops-agent
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ops-agent-read-logs
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: ops-agent-read
+---
+# 앱 서비스는 열지 않는다: 앱 응답은 확인 파드(cluster-addons/ops-probe)의 지표로 본다.
+# 관측 서비스 세 개만, get만(서비스:포트 고정. 포트 이름 http-web 등으로 부르면 다른 이름이라 거부된다)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ops-agent-read-proxy
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/part-of: ops-agent
+rules:
+  - apiGroups: [""]
+    resources: [services/proxy]
+    resourceNames:
+      - "kube-prometheus-stack-prometheus:9090"
+      - "kube-prometheus-stack-alertmanager:9093"
+      - "loki-gateway:80"
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ops-agent-read-proxy
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/part-of: ops-agent
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ops-agent-read-proxy
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: ops-agent-read
+---
+# 승격 툴: Argo CD 앱 url-shortener 하나만, get만(argocd의 Secret·다른 앱은 못 읽음)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ops-agent-read-argocd
+  namespace: argocd
+  labels:
+    app.kubernetes.io/part-of: ops-agent
+rules:
+  - apiGroups: [argoproj.io]
+    resources: [applications]
+    resourceNames: [url-shortener]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ops-agent-read-argocd
+  namespace: argocd
+  labels:
+    app.kubernetes.io/part-of: ops-agent
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ops-agent-read-argocd
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: ops-agent-read
+---
+# prod 조치(결정 ㉢): api 재시작. Deployment url-shortener-api 하나의 get·patch뿐이다(삭제·생성·다른 이름 없음).
+# patch로 바꿀 수 있는 내용은 act-restart-only.yaml이 재시작 표시로 좁힌다.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ops-exec-act
+  namespace: url-shortener
+  labels:
+    app.kubernetes.io/part-of: ops-agent
+rules:
+  - apiGroups: [apps]
+    resources: [deployments]
+    resourceNames: [url-shortener-api]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ops-exec-act
+  namespace: url-shortener
+  labels:
+    app.kubernetes.io/part-of: ops-agent
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ops-exec-act
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: ops-exec-act

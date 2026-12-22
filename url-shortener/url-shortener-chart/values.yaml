@@ -127,6 +127,10 @@ networkPolicy:
     namespace: monitoring
     podSelector:
       app.kubernetes.io/name: prometheus
+  probe:
+    namespace: monitoring
+    podSelector:
+      app.kubernetes.io/name: ops-probe
   dns:
     namespace: kube-system
     podSelector:
@@ -145,6 +149,8 @@ networkPolicy:
 
 # AI 경보 대상 label은 수신기·TLS·분기 검증 후 별도로 활성화한다.
 monitoring:
+  # 클러스터 안에서 늘 보내는 합성 요청(초당 건수). 알람의 최소 트래픽 조건에 더한다.
+  syntheticRps: 0
   aiOps:
     enabled: false
     clusterId: ""

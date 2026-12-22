@@ -1,0 +1,20 @@
+# 확장 가능한 gp3(EBS CSI). I7 증설 사슬(별도 단계, 결정 ㉦)은 PVC를 직접 늘린다(StatefulSet 템플릿은 그대로, 6-3a ⑦).
+# - 암호화: 계정 기본 EBS 키(aws/ebs). 줄이기는 안 된다(늘리기만).
+# - WaitForFirstConsumer: 파드가 놓인 AZ에 볼륨을 만든다(노드 그룹이 두 AZ에 걸쳐 있음).
+# - Delete: PVC를 지우면 EBS도 지운다(ops-power.sh down이 PVC 0을 확인한 뒤 destroy, 잔존 0).
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: ops-gp3-expand
+  labels:
+    app.kubernetes.io/part-of: ops-agent
+  annotations:
+    storageclass.kubernetes.io/is-default-class: "false"
+provisioner: ebs.csi.aws.com
+parameters:
+  type: gp3
+  encrypted: "true"
+  csi.storage.k8s.io/fstype: ext4
+allowVolumeExpansion: true
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Delete
