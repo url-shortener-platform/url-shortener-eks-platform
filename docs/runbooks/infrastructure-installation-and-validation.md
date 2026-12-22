@@ -397,6 +397,16 @@ kubectl apply -f /Users/jounghyeon/dev/Url-Shortener-EKS-Platform/cluster-addons
 kubectl wait -n argocd application/ops-rules --for=jsonpath='{.status.sync.status}'=Synced --timeout=600s
 ~~~
 
+복구 확인용 합성 요청 파드를 설치한다. 이 파드가 없으면 prod api 재시작 뒤 복구 확인이 늘 실패로 끝나 사람을 부른다.
+
+~~~bash
+kubectl apply -f /Users/jounghyeon/dev/Url-Shortener-EKS-Platform/cluster-addons/ops-probe/application.yaml
+kubectl wait -n argocd application/ops-probe --for=jsonpath='{.status.sync.status}'=Synced --timeout=600s
+kubectl rollout status -n monitoring deployment/ops-probe --timeout=300s
+~~~
+
+Prometheus에서 `min(probe_success{job="ops-probe"})`가 1인지 확인한다. 0이면 앱 응답이나 NetworkPolicy를 본다.
+
 DB와 Redis 경로가 모두 정상일 때만 별도 Traefik 라우팅 Application을 적용한다. 이 Application은 `url-shortener/k8s/traefik`의 ClusterIssuer, Middleware, HTTPS·HTTP redirect Ingress와 redirect Service를 관리한다. 과거 `traefik-canary`나 nginx Ingress는 적용하지 않는다.
 
 ~~~bash

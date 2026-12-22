@@ -412,6 +412,150 @@ class OpsRulesTest(unittest.TestCase):
                 self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 
 
+# ── 복구 확인용 합성 요청(ops-probe) ────────────────────────────────────
+
+CHART = REPO / "url-shortener/url-shortener-chart"
+
+
+def render_app(*extra):
+    p = subprocess.run(["helm", "template", "url-shortener", str(CHART), "-n", "url-shortener", "-f", str(CHART / "values.prod.yaml"), *extra],
+                       capture_output=True, text=True, check=True)
+    return [d for d in yaml.safe_load_all(p.stdout) if d]
+
+
+def render_app_network_policy():
+    docs = render_app()
+    pols = [d for d in docs if d["kind"] == "NetworkPolicy"]
+    assert len(pols) == 1, pols
+    return pols[0], docs
+
+
+class OpsProbeTest(unittest.TestCase):
+    NAME = {"app.kubernetes.io/name": "ops-probe"}
+
+    def setUp(self):
+        docs = load_all(ADDONS / "ops-probe/manifests/ops-probe.yaml")
+        self.by = {d["kind"]: d for d in docs}
+        self.assertEqual(sorted(d["kind"] for d in docs),
+                         ["ConfigMap", "Deployment", "NetworkPolicy", "PodDisruptionBudget", "PrometheusRule", "Service", "ServiceMonitor"])
+        self.assertEqual({d["metadata"]["namespace"] for d in docs}, {"monitoring"})
+        self.pod = self.by["Deployment"]["spec"]["template"]["spec"]
+        self.box = self.pod["containers"][0]
+        self.end = self.by["ServiceMonitor"]["spec"]["endpoints"][0]
+
+    def test_application(self):
+        app = load(ADDONS / "ops-probe/application.yaml")
+        src = app["spec"]["source"]
+        self.assertEqual((src["repoURL"], src["targetRevision"], src["path"]), (PLATFORM_GIT, "main", "cluster-addons/ops-probe/manifests"))
+        self.assertEqual([p.name for p in (ADDONS / "ops-probe/manifests").iterdir()], ["ops-probe.yaml"])
+
+    def test_pod_has_no_token_no_root_and_pinned_image(self):
+        self.assertEqual(len(self.pod["containers"]), 1)
+        self.assertIs(self.pod["automountServiceAccountToken"], False)
+        self.assertIs(self.pod["securityContext"]["runAsNonRoot"], True)
+        self.assertEqual(self.box["securityContext"], {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
+                                                       "capabilities": {"drop": ["ALL"]}})
+        self.assertRegex(self.box["image"], r"^quay\.io/prometheus/blackbox-exporter@sha256:[0-9a-f]{64}$")
+        self.assertEqual(self.by["Deployment"]["spec"]["replicas"], 2)
+        self.assertEqual(self.by["PodDisruptionBudget"]["spec"]["minAvailable"], 1)
+
+    def test_only_prometheus_in_only_api_and_dns_out(self):
+        """exporter는 부르는 쪽이 준 주소로 요청을 보낸다. 출처나 목적지가 넓어지면 클러스터 안을 훑는 통로가 된다."""
+        spec = self.by["NetworkPolicy"]["spec"]
+        self.assertEqual((spec["podSelector"], spec["policyTypes"]), ({"matchLabels": self.NAME}, ["Ingress", "Egress"]))
+        self.assertEqual(spec["ingress"], [{"from": [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "prometheus"}}}],
+                                            "ports": [{"protocol": "TCP", "port": 9115}]}])
+        ns = lambda n: {"matchLabels": {"kubernetes.io/metadata.name": n}}  # noqa: E731
+        self.assertEqual(spec["egress"], [
+            {"to": [{"namespaceSelector": ns("kube-system"), "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}],
+             "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]},
+            {"to": [{"namespaceSelector": ns("url-shortener"), "podSelector": {"matchLabels": {"app": "url-shortener-api"}}}],
+             "ports": [{"protocol": "TCP", "port": 8000}]}])
+
+    def test_selectors_and_config_line_up(self):
+        for got in (self.by["Deployment"]["spec"]["selector"]["matchLabels"], self.by["Service"]["spec"]["selector"],
+                    self.by["PodDisruptionBudget"]["spec"]["selector"]["matchLabels"], self.by["ServiceMonitor"]["spec"]["selector"]["matchLabels"]):
+            self.assertEqual(got, self.NAME)
+        self.assertLessEqual(self.NAME.items(), self.by["Deployment"]["spec"]["template"]["metadata"]["labels"].items())
+        self.assertLessEqual(self.NAME.items(), self.by["Service"]["metadata"]["labels"].items())
+        self.assertEqual(self.by["Service"]["metadata"]["name"], "ops-probe", "지표 이름표 job이 이 이름이다(ops-exec opsverify.py)")
+        self.assertNotIn("jobLabel", self.by["ServiceMonitor"]["spec"])
+        port = self.by["Service"]["spec"]["ports"][0]
+        self.assertEqual((port["name"], port["targetPort"], self.end["port"]), ("http", "http", "http"))
+        self.assertEqual(self.box["ports"], [{"name": "http", "containerPort": 9115}])
+        cm = self.by["ConfigMap"]
+        self.assertIs(cm["immutable"], True)
+        self.assertEqual(self.pod["volumes"][0]["configMap"]["name"], cm["metadata"]["name"])
+        mount = self.box["volumeMounts"][0]["mountPath"]
+        self.assertEqual(self.box["args"], [f"--config.file={mount}/{list(cm['data'])[0]}"])
+
+    def test_probe_matches_lab_check_and_stays_under_alert_gates(self):
+        mods = yaml.safe_load(self.by["ConfigMap"]["data"]["config.yml"])["modules"]
+        self.assertEqual(self.end["params"]["module"], list(mods))
+        mod = mods["api_get"]
+        self.assertEqual((mod["timeout"], mod["http"]["method"], mod["http"]["follow_redirects"]), ("2s", "GET", False))
+        self.assertEqual(set(mod["http"]) & {"valid_status_codes", "tls_config", "headers", "body"}, set(), "기본값(2xx)만 성공")
+        self.assertEqual(self.end["params"]["target"], ["http://url-shortener-svc.url-shortener.svc.cluster.local/items?limit=1"])
+        self.assertEqual((self.end["interval"], self.end["scrapeTimeout"]), ("4s", "3s"), "ops-exec가 4분에 파드당 60번을 센다")
+        rps = load(CHART / "values.prod.yaml")["monitoring"]["syntheticRps"]
+        self.assertEqual(self.by["Deployment"]["spec"]["replicas"] / 4, rps, "앱 알람의 최소 트래픽 조건에 더하는 값")
+        self.assertIn("probe_success", self.end["metricRelabelings"][0]["regex"].split("|"))
+
+    @unittest.skipUnless(shutil.which("helm") or os.environ.get("CI"), "helm이 없어 건너뜀 — 검증 완료 아님")
+    def test_app_opens_exactly_one_more_source(self):
+        pol, docs = render_app_network_policy()
+        self.assertEqual(pol["spec"]["podSelector"], {"matchLabels": {"app": "url-shortener-api"}})
+        got = []
+        for rule in pol["spec"]["ingress"]:
+            self.assertEqual((len(rule["from"]), rule["ports"]), (1, [{"protocol": "TCP", "port": 8000}]))
+            src = rule["from"][0]
+            self.assertLessEqual(set(src), {"namespaceSelector", "podSelector"}, "주소 대역으로 열지 않는다")
+            got.append((src.get("namespaceSelector", {}).get("matchLabels", {}).get("kubernetes.io/metadata.name"),
+                        src["podSelector"]["matchLabels"].get("app") or src["podSelector"]["matchLabels"]["app.kubernetes.io/name"]))
+        self.assertEqual(sorted(got, key=str), sorted([(None, "url-shortener-smoke-test"), ("traefik", "traefik"),
+                                                       ("monitoring", "prometheus"), ("monitoring", "ops-probe")], key=str))
+        svc = next(d for d in docs if d["kind"] == "Service" and d["metadata"]["name"] == "url-shortener-svc")
+        self.assertEqual((svc["spec"]["selector"], svc["spec"]["ports"][0]["port"], svc["spec"]["ports"][0]["targetPort"]),
+                         ({"app": "url-shortener-api"}, 80, 8000), "나가는 정책의 라벨·포트와 같아야 ClusterIP로 닿는다")
+
+    @unittest.skipUnless(shutil.which("helm") or os.environ.get("CI"), "helm이 없어 건너뜀 — 검증 완료 아님")
+    def test_alert_gates_still_mean_one_user_request_per_second(self):
+        def gates(*extra):
+            rule = next(d for d in render_app(*extra) if d["kind"] == "PrometheusRule")
+            return {r["alert"]: re.search(r">\s*([0-9.]+)\s*$", r["expr"]).group(1)
+                    for g in rule["spec"]["groups"] for r in g["rules"] if r["alert"] != "Watchdog"}
+        by_part = {"DBQueryLatencyHigh": "1", "APIRequestLatencyHigh": "1"}   # 작업·경로별 조건이라 그대로
+        total = ("HighErrorRate", "CacheHitRateLow", "CacheOperationErrorHigh")
+        self.assertEqual(gates(), dict(by_part, **{a: "1.5" for a in total}))
+        self.assertEqual(gates("--set", "monitoring.syntheticRps=0"), dict(by_part, **{a: "1" for a in total}), "합성 요청이 없는 lab은 그대로")
+
+    def test_failing_probe_is_noticed_but_does_not_wake_anyone(self):
+        rules = [r for g in self.by["PrometheusRule"]["spec"]["groups"] for r in g["rules"]]
+        self.assertEqual([r["alert"] for r in rules], ["OpsProbeFailing"])
+        self.assertNotIn("ai_ops", rules[0]["labels"], "이 이름표가 있으면 20분 뒤 휴대폰이 울린다")
+        self.assertEqual((rules[0]["labels"]["severity"], rules[0]["labels"]["cluster_id"]), ("warning", CLUSTER_ID))
+        self.assertIn("or vector(0)", rules[0]["expr"], "기록이 없을 때도 알린다")
+        self.assertEqual(rules[0]["expr"].count('probe_success{job="ops-probe", namespace="monitoring"}'), 2)
+
+    @unittest.skipUnless(os.environ.get("OPS_PROMTOOL"), "OPS_PROMTOOL(promtool 경로)이 없어 건너뜀 — 검증 완료 아님")
+    def test_promtool_probe_rule(self):
+        with tempfile.TemporaryDirectory() as d:
+            rules = Path(d) / "ops-probe-rules.yaml"
+            rules.write_text(yaml.safe_dump({"groups": self.by["PrometheusRule"]["spec"]["groups"]}, allow_unicode=True, sort_keys=False))
+            shutil.copy(Path(__file__).with_name("ops-probe-rules.test.yaml"), d)
+            for args in (["check", "rules", str(rules)], ["test", "rules", str(Path(d) / "ops-probe-rules.test.yaml")]):
+                p = subprocess.run([os.environ["OPS_PROMTOOL"], *args], capture_output=True, text=True)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+    @unittest.skipUnless(os.environ.get("OPS_BLACKBOX"), "OPS_BLACKBOX(exporter 경로)가 없어 건너뜀 — 검증 완료 아님")
+    def test_exporter_accepts_config(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / "config.yml"
+            cfg.write_text(self.by["ConfigMap"]["data"]["config.yml"])
+            p = subprocess.run([os.environ["OPS_BLACKBOX"], "--config.check", f"--config.file={cfg}"], capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+
 # ── terraform 접근 경계(텍스트) ─────────────────────────────────────────
 
 def tf_text():

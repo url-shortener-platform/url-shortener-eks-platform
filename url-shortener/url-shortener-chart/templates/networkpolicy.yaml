@@ -45,6 +45,17 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.api.port }}
+    # 복구 확인용 합성 요청 파드(cluster-addons/ops-probe)만 사용자 경로를 부를 수 있다.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.probe.namespace | quote }}
+          podSelector:
+            matchLabels:
+              {{- toYaml .Values.networkPolicy.probe.podSelector | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.api.port }}
   egress:
     # RDS·Redis 호스트 이름을 해석하기 위한 CoreDNS 통신이다.
     - to:
