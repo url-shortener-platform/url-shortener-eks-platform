@@ -47,6 +47,28 @@ AI CI 전달기의 GitHub Actions 읽기 토큰 원본은 같은 디렉터리의
 - **각 적용 직후 명시된 검증이 통과해야만 다음 적용으로 넘어간다.** `Synced`만으로는 부족하며 필요한 `Healthy`, Pod `Ready`, PVC `Bound`, 실제 HTTP/DB 응답을 확인한다. 실패·시간 초과·예상 밖 Terraform 변경이면 중단하고 원인을 조사한다.
 - 첫 이미지가 ECR에 없으면 앱 Application 등록은 보류하고, 9절의 수동 `image-only` 실행으로 이미지를 확보한다. 이 실행은 GitOps 설정을 수정하지 않으며 배포·롤백도 하지 않는다. 결과의 태그를 별도 GitOps 변경으로 main에 반영하고 ECR digest를 확인한 뒤 앱을 등록한다. 로컬 Docker Desktop 실행·수동 빌드·ECR 직접 푸시는 하지 않는다.
 
+### 0-1. ops-agent로 한 번에 켜고 끄기 (6단계, practice)
+
+ops-agent 6단계의 AWS 세션은 아래 명령으로 켜고 끈다. 2~7절, 8-1~8-3절, 9절, 11절의 설치를 같은 원본·같은 순서로 하고, 단계마다 준비됐는지 확인한다. 명령은 모두 사용자 터미널에서 돌린다. 2절 이후의 손 명령은 원리 설명과, 한 단계만 따로 고칠 때 쓴다.
+
+~~~bash
+export AWS_PROFILE=urlshortener-new TF_VAR_environment=practice
+cd /Users/jounghyeon/dev/ops-agent
+bin/ops-apply.sh --tfdir /Users/jounghyeon/dev/plat-main/terraform
+bin/ops-power.sh up --tfdir /Users/jounghyeon/dev/plat-main/terraform
+bin/ops-power.sh down --tfdir /Users/jounghyeon/dev/plat-main/terraform
+~~~
+
+- `plat-main`은 이 저장소의 `main`만 두는 폴더다. 로컬이 GitHub main과 다르거나 바뀐 파일이 있으면 설치하지 않는다.
+- 중간에 멈추면 이유를 고치고 `up`을 다시 돌린다. 이미 된 단계는 확인만 하고 지나간다.
+- 켜기 전에 플랫폼 저장소의 변수 `OPS_AUTOMERGE`를 `off`로 두고, 끈 뒤에 `on`으로 되돌린다. 설치 중에 봇이 PR을 병합하면 설치 원본이 main과 달라져 멈춘다. main 끝이 봇 병합이면 "사람이 병합한 main만"이라는 확인에 걸려, 사람이 다음 PR을 병합할 때까지 설치할 수 없다.
+- practice에서는 철거 때 ECR도 비워진다. `ops-apply`가 끝나면 바로 9절의 `image-only`를 돌리고, 그동안 `up`을 시작한다. 이미지가 ECR에 없으면 `up`은 앱 앞에서 멈춘다. 태그 PR을 병합하고 `git pull --ff-only` 한 뒤 다시 돌린다.
+- 실패로 끝난 Argo CD 동기화는 `up`이 한 번 다시 하고, 옛 커밋에 걸린 동기화는 끝낸다. helm 설치가 중간에 끊겼으면 푸는 명령을 보여 주고 멈춘다.
+- api 인증서가 늦으면 경고만 하고 계속한다. Let's Encrypt는 같은 이름의 인증서를 7일에 5장까지만 내주므로, 한 주에 여러 번 새로 설치하면 걸릴 수 있다.
+- 설치가 끝난 뒤 다시 돌릴 때는 `ops-rules`가 이미 있다. 앱이 3분 넘게 내려가면 실제 장애와 똑같이 알람이 오고, 20분 안에 풀리지 않으면 휴대폰이 울린다.
+- 하지 않는 것: 1-1절과 11-1절의 AI 구성, 8-4절의 Argo CD 외부 공개와 CI 토큰. 지금 배포 경로가 쓰지 않으므로 관리 화면을 인터넷에 열지 않는다. 필요하면 8-4절을 손으로 한다.
+- 손으로 설치할 때도 순서는 같다: 앱이 Healthy → `ops-probe` 지표 1 → `ops-rules`.
+
 ## 1. Terraform 원격 state와 인프라
 
 Terraform CLI는 1.14.7을 사용한다. 운영과 실습은 서로 다른 작업 디렉터리, backend key, project_name을 쓴다. 아래는 운영 기준이다. **Terraform 단계에 필요한 비밀 입력은 DB 비밀번호와 회전 버전뿐이다.** `APP_SECRET_FILE`은 RDS endpoint가 만들어진 뒤 6절에서 준비한다.
@@ -177,6 +199,8 @@ Redis 비밀번호는 문서나 쉘 명령에 직접 넣지 않는다. Git 밖�
 
 ~~~yaml
 architecture: standalone
+image:
+  digest: sha256:94663aefa4f26531c1f63dfe3d0ea175c45a6b70cd3d30323324a86d928532b0   # 8.10.5. 공개 이미지 태그가 latest뿐이라 고정한다
 auth:
   password: <비밀 저장소에서 제공>
 master:
@@ -187,9 +211,7 @@ master:
 ~~~
 
 ~~~bash
-helm repo add bitnami https://charts.bitnami.com/bitnami
-helm repo update
-helm upgrade --install redis bitnami/redis -n url-shortener --values "$REDIS_HELM_VALUES_FILE"
+helm upgrade --install redis oci://registry-1.docker.io/bitnamicharts/redis --version 28.3.16 -n url-shortener --values "$REDIS_HELM_VALUES_FILE"
 kubectl wait -n url-shortener pod/redis-master-0 --for=condition=Ready --timeout=300s
 kubectl wait -n url-shortener pvc --all --for=jsonpath='{.status.phase}'=Bound --timeout=300s
 kubectl get pods,svc,pvc -n url-shortener
@@ -239,6 +261,27 @@ kubectl get pods,pvc -n monitoring
 ~~~
 
 Argo CD Application은 외부 Helm chart 83.7.0과 `main`의 `cluster-addons/prometheus/values.yaml`을 조합한다. Prometheus CR 생성, Prometheus·Grafana·Alertmanager Pod `Ready`, 해당 PVC `Bound`까지 확인한 뒤 다음 단계로 간다. Secret과 Pod가 존재하는 것만으로 Slack/Watchdog의 실제 수신 성공을 단정하지 않는다.
+
+### 7-1. EKS용 heartbeat URL
+
+ops-agent 6단계의 EKS는 `HEARTBEAT_WEBHOOK_FILE`로 `~/.local/share/ops-agent/oncall/hc-eks-watchdog.url`을 쓴다. 자격 디렉터리의 `watchdog-heartbeat-url`은 예전 체크의 URL이라, 그것을 넣으면 EKS 체크에 핑이 오지 않는다.
+
+### 7-2. StorageClass, Loki, Alloy, ops-agent 권한
+
+Loki의 디스크가 `ops-gp3-expand`를 쓰므로 StorageClass를 먼저 넣는다. `ops-access`는 `monitoring`·`url-shortener`·`argocd` 이름공간이 있어야 한다. 이것이 없으면 Hermes의 EKS 읽기와 자동 재시작이 모두 403이 된다. 한 줄씩 Synced·Healthy를 확인하고 다음으로 간다.
+
+~~~bash
+kubectl apply -f /Users/jounghyeon/dev/Url-Shortener-EKS-Platform/cluster-addons/storage/application.yaml
+kubectl wait -n argocd application/ops-storage --for=jsonpath='{.status.health.status}'=Healthy --timeout=300s
+kubectl get storageclass ops-gp3-expand
+kubectl apply -f /Users/jounghyeon/dev/Url-Shortener-EKS-Platform/cluster-addons/loki/application.yaml
+kubectl wait -n argocd application/loki --for=jsonpath='{.status.health.status}'=Healthy --timeout=600s
+kubectl wait -n monitoring pvc/storage-loki-0 --for=jsonpath='{.status.phase}'=Bound --timeout=300s
+kubectl apply -f /Users/jounghyeon/dev/Url-Shortener-EKS-Platform/cluster-addons/alloy/application.yaml
+kubectl wait -n argocd application/alloy --for=jsonpath='{.status.health.status}'=Healthy --timeout=600s
+kubectl apply -f /Users/jounghyeon/dev/Url-Shortener-EKS-Platform/cluster-addons/ops-access/application.yaml
+kubectl wait -n argocd application/ops-access --for=jsonpath='{.status.sync.status}'=Synced --timeout=300s
+~~~
 
 ## 8. cert-manager, Traefik, DNS, Argo CD HTTPS·CI 인증
 
@@ -390,14 +433,7 @@ done
 test "$REDIS_CHECK_FAILED" -eq 0
 ~~~
 
-앱이 정상인 것을 확인한 뒤에 EKS 알람 규칙(I7·I8·api 전체 다운)을 설치한다. 앱보다 먼저 설치하면 `OpsApiDown`이 아직 없는 앱을 장애로 보고 비상 호출까지 간다.
-
-~~~bash
-kubectl apply -f /Users/jounghyeon/dev/Url-Shortener-EKS-Platform/cluster-addons/ops-rules/application.yaml
-kubectl wait -n argocd application/ops-rules --for=jsonpath='{.status.sync.status}'=Synced --timeout=600s
-~~~
-
-복구 확인용 합성 요청 파드를 설치한다. 이 파드가 없으면 prod api 재시작 뒤 복구 확인이 늘 실패로 끝나 사람을 부른다.
+앱이 정상인 것을 확인한 뒤 복구 확인용 합성 요청 파드를 설치한다. 이 파드가 없으면 prod api 재시작 뒤 복구 확인이 늘 실패로 끝나 사람을 부른다.
 
 ~~~bash
 kubectl apply -f /Users/jounghyeon/dev/Url-Shortener-EKS-Platform/cluster-addons/ops-probe/application.yaml
@@ -406,6 +442,13 @@ kubectl rollout status -n monitoring deployment/ops-probe --timeout=300s
 ~~~
 
 Prometheus에서 `min(probe_success{job="ops-probe"})`가 1인지 확인한다. 0이면 앱 응답이나 NetworkPolicy를 본다.
+
+앱이 정상이고 위 지표가 1인 것을 확인한 뒤에 EKS 알람 규칙(I7·I8·api 전체 다운)을 설치한다. 앱보다 먼저 설치하면 `OpsApiDown`이 아직 없는 앱을 장애로 보고 비상 호출까지 간다. `ops-probe`보다 먼저 설치하면 그 사이의 자동 재시작이 복구 확인에서 실패한다.
+
+~~~bash
+kubectl apply -f /Users/jounghyeon/dev/Url-Shortener-EKS-Platform/cluster-addons/ops-rules/application.yaml
+kubectl wait -n argocd application/ops-rules --for=jsonpath='{.status.sync.status}'=Synced --timeout=600s
+~~~
 
 DB와 Redis 경로가 모두 정상일 때만 별도 Traefik 라우팅 Application을 적용한다. 이 Application은 `url-shortener/k8s/traefik`의 ClusterIssuer, Middleware, HTTPS·HTTP redirect Ingress와 redirect Service를 관리한다. 과거 `traefik-canary`나 nginx Ingress는 적용하지 않는다.
 
