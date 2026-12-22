@@ -231,7 +231,7 @@ Redis PVC는 `Bound`, 앱 Secret의 키는 `DATABASE_URL`, `DATABASE_READ_URL`, 
 
 ## 7. 모니터링 Secret과 Prometheus
 
-B-05의 [내부 TLS·인증 Secret 준비](../../ai-ops/docs/B5-webhook-identity.md)를 **이 절의 모니터링 Application 적용 전에** 먼저 수행한다. `ai-ops` namespace의 수신기 Secret과 monitoring의 `ai-ops-alertmanager-auth`가 필요하다. main의 Alertmanager가 인증 Secret을 참조하므로 11-1절까지 준비를 미루면 기존 Watchdog도 시작하지 못할 수 있다. 기존 Secret은 소유권·키·CA/인증값 일치·만료를 검증하고 임의로 덮어쓰지 않는다.
+monitoring의 `alert-sender` Secret(키 `token`·`irm-url`·`ops-prod.tmpl`)을 **이 절의 모니터링 Application 적용 전에** 먼저 만든다. main의 Alertmanager가 이 Secret을 마운트하므로 없으면 파드가 뜨지 않고 Watchdog도 멈춘다. 키의 뜻과 파일 꼴은 [wf03 README](../../cluster-addons/prometheus/wf03/README.md)의 6단계-3e 절에 있다. 예전 `ai-ops-alertmanager-auth`는 Alertmanager가 더 쓰지 않는다(ops-agent 6단계-3e).
 
 보호된 파일로 grafana-admin-secret, alertmanager-slack-secret, alertmanager-heartbeat-secret을 만든다. Grafana Secret에는 admin-user와 admin-password, 두 Alertmanager Secret에는 webhook-url 키가 있어야 한다. 각 파일은 의도하지 않은 끝 줄바꿈 없이 준비한다. Secret 값이나 생성 명령의 리터럴을 가이드에 넣지 않는다.
 
@@ -241,10 +241,10 @@ B-05의 [내부 TLS·인증 Secret 준비](../../ai-ops/docs/B5-webhook-identity
 kubectl create secret generic grafana-admin-secret -n monitoring --from-file=admin-user="$GRAFANA_ADMIN_USER_FILE" --from-file=admin-password="$GRAFANA_ADMIN_PASSWORD_FILE" --dry-run=client -o yaml | kubectl apply -f -
 kubectl create secret generic alertmanager-slack-secret -n monitoring --from-file=webhook-url="$SLACK_WEBHOOK_FILE" --dry-run=client -o yaml | kubectl apply -f -
 kubectl create secret generic alertmanager-heartbeat-secret -n monitoring --from-file=webhook-url="$HEARTBEAT_WEBHOOK_FILE" --dry-run=client -o yaml | kubectl apply -f -
-kubectl get secret grafana-admin-secret alertmanager-slack-secret alertmanager-heartbeat-secret -n monitoring
+kubectl get secret grafana-admin-secret alertmanager-slack-secret alertmanager-heartbeat-secret alert-sender -n monitoring
 ~~~
 
-세 Secret이 존재하고 필요한 키가 있는지 **값을 출력하지 않고** 확인한다. 적용 전에 Argo CD가 읽을 `main`의 Prometheus values도 점검한다. 특히 `retentionSize`는 `40GiB`처럼 단위 끝에 `B`가 필요하며 `40Gi`는 Prometheus CR에서 거부된다. 기존 수동 Helm release가 있으면 Argo CD와 이중 관리하지 않는다.
+네 Secret이 존재하고 필요한 키가 있는지 **값을 출력하지 않고** 확인한다. 적용 전에 Argo CD가 읽을 `main`의 Prometheus values도 점검한다. 특히 `retentionSize`는 `40GiB`처럼 단위 끝에 `B`가 필요하며 `40Gi`는 Prometheus CR에서 거부된다. 기존 수동 Helm release가 있으면 Argo CD와 이중 관리하지 않는다.
 
 ~~~bash
 git fetch origin main
