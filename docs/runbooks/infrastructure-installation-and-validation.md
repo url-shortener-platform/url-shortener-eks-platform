@@ -390,6 +390,13 @@ done
 test "$REDIS_CHECK_FAILED" -eq 0
 ~~~
 
+앱이 정상인 것을 확인한 뒤에 EKS 알람 규칙(I7·I8·api 전체 다운)을 설치한다. 앱보다 먼저 설치하면 `OpsApiDown`이 아직 없는 앱을 장애로 보고 비상 호출까지 간다.
+
+~~~bash
+kubectl apply -f /Users/jounghyeon/dev/Url-Shortener-EKS-Platform/cluster-addons/ops-rules/application.yaml
+kubectl wait -n argocd application/ops-rules --for=jsonpath='{.status.sync.status}'=Synced --timeout=600s
+~~~
+
 DB와 Redis 경로가 모두 정상일 때만 별도 Traefik 라우팅 Application을 적용한다. 이 Application은 `url-shortener/k8s/traefik`의 ClusterIssuer, Middleware, HTTPS·HTTP redirect Ingress와 redirect Service를 관리한다. 과거 `traefik-canary`나 nginx Ingress는 적용하지 않는다.
 
 ~~~bash

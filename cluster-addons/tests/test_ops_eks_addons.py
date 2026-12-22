@@ -356,7 +356,7 @@ class OpsRulesTest(unittest.TestCase):
 
     def test_rule_shape(self):
         self.assertEqual((self.doc["kind"], self.doc["metadata"]["namespace"]), ("PrometheusRule", "monitoring"))
-        self.assertEqual(set(self.rules), {"OpsVolumeUsageHigh", "OpsApiMemoryHigh"})
+        self.assertEqual(set(self.rules), {"OpsVolumeUsageHigh", "OpsApiMemoryHigh", "OpsApiDown"})
         i7, i8 = self.rules["OpsVolumeUsageHigh"], self.rules["OpsApiMemoryHigh"]
         self.assertEqual(i7["for"], "5m")
         self.assertRegex(i7["expr"], r">\s*0\.85\s*$")
@@ -365,6 +365,19 @@ class OpsRulesTest(unittest.TestCase):
         self.assertEqual(i8["for"], "3m")
         self.assertRegex(i8["expr"], r">\s*0\.9\s*$")
         self.assertEqual(i8["labels"]["target"], "api", "대응표 인자(rolling-restart target=api)")
+
+    def test_api_down_rule_targets_the_real_deployment(self):
+        """이름이 어긋나면 늘 0으로 보여 거짓 호출이 난다. Argo 앱 이름(=Helm release)·차트 이름 꼴과 대조한다."""
+        down = self.rules["OpsApiDown"]
+        app = load(REPO / "url-shortener/k8s/argocd/application.yaml")
+        release, ns = app["metadata"]["name"], app["spec"]["destination"]["namespace"]
+        self.assertNotIn("releaseName", app["spec"]["source"]["helm"])
+        chart = (REPO / "url-shortener/url-shortener-chart/templates/deployment.yaml").read_text()
+        self.assertIn("  name: {{ .Release.Name }}-api\n", chart)
+        self.assertIn(f'{{namespace="{ns}", deployment="{release}-api"}}', down["expr"])
+        self.assertEqual((down["labels"]["namespace"], down["labels"]["workload"]), (ns, f"{release}-api"))
+        self.assertIn("or vector(0)", down["expr"], "지표가 없을 때도 울려야 한다")
+        self.assertEqual((down["for"], down["labels"]["severity"]), ("3m", "critical"))
 
     def test_cluster_labels_match_prod_values_and_external_labels(self):
         prod = load(REPO / "url-shortener/url-shortener-chart/values.prod.yaml")["monitoring"]["aiOps"]

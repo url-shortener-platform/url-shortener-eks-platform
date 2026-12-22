@@ -1,4 +1,4 @@
-# promtool test rules: I7·I8(ops-agent 6단계-3d). rule_files는 test_ops_eks_addons.py가 PrometheusRule의 spec을
+# promtool test rules: I7·I8·api 전체 다운(ops-agent 6단계-3d). rule_files는 test_ops_eks_addons.py가 PrometheusRule의 spec을
 # 같은 임시 폴더에 풀어 둔 파일이다(이 파일만으로는 돌지 않는다). 평가 주기는 규칙 그룹의 30초다.
 rule_files:
   - ops-eks-rules.yaml
@@ -105,3 +105,118 @@ tests:
       - eval_time: 8m
         alertname: OpsVolumeUsageHigh
         exp_alerts: []
+
+  # api 전체 다운: 2개 → 0개(2분)면 3분 뒤 발화. 하나라도 살아나면 풀린다.
+  - interval: 30s
+    input_series:
+      - series: 'kube_deployment_status_replicas_available{namespace="url-shortener", deployment="url-shortener-api"}'
+        values: '2x3 0x11 1x15'
+    alert_rule_test:
+      - eval_time: 4m30s
+        alertname: OpsApiDown
+        exp_alerts: []
+      - eval_time: 5m30s
+        alertname: OpsApiDown
+        exp_alerts:
+          - exp_labels:
+              namespace: url-shortener
+              ai_ops: enabled
+              cluster_id: urlshortener
+              environment: production
+              service: url-shortener-svc
+              workload: url-shortener-api
+              target: api
+              severity: critical
+            exp_annotations:
+              summary: "api 전체 다운: 준비된 api 파드가 0개"
+              description: "url-shortener-api의 사용 가능한 파드가 3분 넘게 0개이거나 상태 지표가 없습니다. 파드·Deployment와 kube-state-metrics를 확인하세요."
+      - eval_time: 8m
+        alertname: OpsApiDown
+        exp_alerts: []
+
+  # 하나만 남아도 발화하지 않음. 다른 Deployment의 0개는 상관없음.
+  - interval: 30s
+    input_series:
+      - series: 'kube_deployment_status_replicas_available{namespace="url-shortener", deployment="url-shortener-api"}'
+        values: '1x30'
+      - series: 'kube_deployment_status_replicas_available{namespace="url-shortener", deployment="other"}'
+        values: '0x30'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: OpsApiDown
+        exp_alerts: []
+
+  # 재시작처럼 3분 안에 돌아오면 발화하지 않음.
+  - interval: 30s
+    input_series:
+      - series: 'kube_deployment_status_replicas_available{namespace="url-shortener", deployment="url-shortener-api"}'
+        values: '2x3 0x4 2x20'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: OpsApiDown
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: OpsApiDown
+        exp_alerts: []
+
+  # 지표가 사라져도(Deployment 삭제·kube-state-metrics 정지) 발화. 0개였다가 지표가 끊겨도 같은 알람이 이어진다.
+  - interval: 30s
+    input_series:
+      - series: 'kube_deployment_status_replicas_available{namespace="url-shortener", deployment="url-shortener-api"}'
+        values: '2x3 0x3 _x24'
+    alert_rule_test:
+      - eval_time: 5m30s
+        alertname: OpsApiDown
+        exp_alerts:
+          - exp_labels:
+              namespace: url-shortener
+              ai_ops: enabled
+              cluster_id: urlshortener
+              environment: production
+              service: url-shortener-svc
+              workload: url-shortener-api
+              target: api
+              severity: critical
+            exp_annotations:
+              summary: "api 전체 다운: 준비된 api 파드가 0개"
+              description: "url-shortener-api의 사용 가능한 파드가 3분 넘게 0개이거나 상태 지표가 없습니다. 파드·Deployment와 kube-state-metrics를 확인하세요."
+      - eval_time: 12m
+        alertname: OpsApiDown
+        exp_alerts:
+          - exp_labels:
+              namespace: url-shortener
+              ai_ops: enabled
+              cluster_id: urlshortener
+              environment: production
+              service: url-shortener-svc
+              workload: url-shortener-api
+              target: api
+              severity: critical
+            exp_annotations:
+              summary: "api 전체 다운: 준비된 api 파드가 0개"
+              description: "url-shortener-api의 사용 가능한 파드가 3분 넘게 0개이거나 상태 지표가 없습니다. 파드·Deployment와 kube-state-metrics를 확인하세요."
+
+  # 지표가 처음부터 없으면 발화(그래서 앱보다 먼저 설치하지 않는다).
+  - interval: 30s
+    input_series:
+      - series: 'kube_deployment_status_replicas_available{namespace="url-shortener", deployment="other"}'
+        values: '0x30'
+    alert_rule_test:
+      - eval_time: 2m30s
+        alertname: OpsApiDown
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: OpsApiDown
+        exp_alerts:
+          - exp_labels:
+              namespace: url-shortener
+              ai_ops: enabled
+              cluster_id: urlshortener
+              environment: production
+              service: url-shortener-svc
+              workload: url-shortener-api
+              target: api
+              severity: critical
+            exp_annotations:
+              summary: "api 전체 다운: 준비된 api 파드가 0개"
+              description: "url-shortener-api의 사용 가능한 파드가 3분 넘게 0개이거나 상태 지표가 없습니다. 파드·Deployment와 kube-state-metrics를 확인하세요."

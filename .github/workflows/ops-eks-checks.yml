@@ -50,7 +50,7 @@ jobs:
           curl -fsSL -o "$RUNNER_TEMP/prom/p.tar.gz" https://github.com/prometheus/prometheus/releases/download/v3.11.2/prometheus-3.11.2.linux-amd64.tar.gz
           echo "f643ea1ee90d109329302d27bddb1fb2e52655b1fa84e9e26f9a6f340da144a6  $RUNNER_TEMP/prom/p.tar.gz" | sha256sum --check --status
           tar -xzf "$RUNNER_TEMP/prom/p.tar.gz" -C "$RUNNER_TEMP/prom" --strip-components=1 prometheus-3.11.2.linux-amd64/promtool
-      - name: RBAC·SC·Loki·Alloy 정적 검사, I7·I8 promtool 시험, terraform 접근 경계(텍스트)
+      - name: RBAC·SC·Loki·Alloy 정적 검사, I7·I8·api 전체 다운 promtool 시험, terraform 접근 경계(텍스트)
         env:
           OPS_PROMTOOL: ${{ runner.temp }}/prom/promtool
         run: |
