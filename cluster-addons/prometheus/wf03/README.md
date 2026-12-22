@@ -54,3 +54,41 @@ WF11(실환경 전 구간 검증) 결정에 따라 **배포 values를 전환했�
   - WF10이 `ai-ops/ai-ops`로 배포돼야 한다.
   - `ai-ops-alertmanager-auth` Secret(token, ca.crt)이 WF10 사건 수신기의 토큰·CA와 같아야 한다.
 - **더 이상 맞지 않는 도구:** 예전 `/v1/alerts` 분기를 추가하던 AI 쪽 `prepare_alertmanager.py`/`build_routing`은 이 values와 맞지 않는다. 재설치 때 쓰지 않는다.
+
+## ops-agent 수신 경로 · 2026-12-22 (6단계-3e)
+
+위 WF11 전환을 대신한다. EKS 알람은 ops-agent가 받으므로 `ai-events` 수신기와 `ai-ops-alertmanager-auth` Secret을 뺐다. `legacy-values.yaml`은 그대로 둔다.
+
+| 알람 | 가는 곳 |
+|---|---|
+| `alertname="Watchdog"` | Healthchecks(1분마다) |
+| `ai_ops="enabled"` | prod 알람 채널(봇 글, 발생 때만 에이전트 멘션) + 20분 안에 안 풀리면 Grafana IRM |
+| 나머지 | 기존 Incoming Webhook 공지(글 그대로) |
+
+`../values.yaml`은 아래 명령의 결과다. 출력 파일이 이미 있으면 멈추므로 새 파일에 만든 뒤 옮긴다.
+
+```sh
+python cluster-addons/prometheus/wf03/prepare.py --mode prod \
+  --values cluster-addons/prometheus/wf03/legacy-values.yaml \
+  --source-alias eks-seoul --investigation-channel '#ai-ops' --output /tmp/values-prod.yaml
+```
+
+**Alertmanager보다 먼저 있어야 하는 Secret**(namespace `monitoring`). 하나라도 없으면 파드가 뜨지 않는다. 값은 저장소에 두지 않는다.
+
+| Secret | 키 | 값 |
+|---|---|---|
+| `alert-sender` | `token` | alert-sender 봇 토큰 |
+| | `irm-url` | Grafana IRM EKS 통합 URL |
+| | `ops-prod.tmpl` | 채널 ID와 에이전트 user ID(아래 한 줄) |
+| `alertmanager-heartbeat-secret` | `webhook-url` | Healthchecks EKS 체크 URL |
+| `alertmanager-slack-secret` | `webhook-url` | Incoming Webhook URL |
+
+```
+{{ define "ops.prod.channel" }}<채널 ID>{{ end }}{{ define "ops.prod.agent" }}<에이전트 user ID>{{ end }}
+```
+
+Slack `channel` 칸은 파일 경로를 받지 않지만 템플릿은 받아서 이렇게 둔다. `ops-prod.tmpl` 키가 빠지면 파드는 뜨지만 봇 글이 채널 없이 나가 실패한다(IRM 20분 경로는 그대로 간다). 그래서 만드는 쪽이 키 세 개와 ID 꼴을 확인해야 한다. `irm-url`은 GET 200인지도 확인한다. 틀린 URL이면 20분 호출이 조용히 실패하고 Healthchecks는 이 고장을 보지 못한다.
+
+Slack의 빈 칸은 `''` 대신 `'{{ "" }}'`로 둔다. prometheus-operator가 빈 문자열 칸을 지우면 기본 제목과 내부 Alertmanager 링크가 되살아나기 때문이다.
+
+IRM·Healthchecks 웹훅 본문에는 이름표·annotation과 클러스터 내부 주소(externalURL)가 실린다. 비밀값은 없다.
