@@ -138,6 +138,7 @@ subjects:
     kind: Group
     name: ops-agent-read
 ---
+# 앱 서비스는 열지 않는다: 앱 응답은 확인 파드(cluster-addons/ops-probe)의 지표로 본다.
 # 관측 서비스 세 개만, get만(서비스:포트 고정. 포트 이름 http-web 등으로 부르면 다른 이름이라 거부된다)
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -160,37 +161,6 @@ kind: RoleBinding
 metadata:
   name: ops-agent-read-proxy
   namespace: monitoring
-  labels:
-    app.kubernetes.io/part-of: ops-agent
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: ops-agent-read-proxy
-subjects:
-  - apiGroup: rbac.authorization.k8s.io
-    kind: Group
-    name: ops-agent-read
----
-# 앱 상태 확인(lab과 같은 이름). prod 앱 NetworkPolicy가 API 서버 출처를 허용하지 않으면 RBAC가 있어도 닿지 않는다
-# (세션 0·1에서 확인, 6-3d 기록 참고).
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: ops-agent-read-proxy
-  namespace: url-shortener
-  labels:
-    app.kubernetes.io/part-of: ops-agent
-rules:
-  - apiGroups: [""]
-    resources: [services/proxy]
-    resourceNames: ["url-shortener-svc:80"]
-    verbs: [get]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: ops-agent-read-proxy
-  namespace: url-shortener
   labels:
     app.kubernetes.io/part-of: ops-agent
 roleRef:

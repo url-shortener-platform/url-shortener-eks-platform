@@ -32,7 +32,6 @@ PROXY_NAMES = {
         "kube-prometheus-stack-alertmanager:9093",
         "loki-gateway:80",
     },
-    "url-shortener": {"url-shortener-svc:80"},
 }
 WRITE_VERBS = {"create", "update", "patch", "delete", "deletecollection", "escalate", "bind", "impersonate",
                "approve", "sign", "*"}
@@ -176,7 +175,7 @@ class OpsAccessRbacTest(unittest.TestCase):
             self.assertTrue(a(READ_GROUP, "get", "services/proxy", mon, svc), svc)
             self.assertFalse(a(READ_GROUP, "create", "services/proxy", mon, svc), "silence POST는 거부")
             self.assertFalse(a(READ_GROUP, "delete", "services/proxy", mon, svc), "silence DELETE는 거부")
-        self.assertTrue(a(READ_GROUP, "get", "services/proxy", "url-shortener", "url-shortener-svc:80"))
+        self.assertFalse(a(READ_GROUP, "get", "services/proxy", "url-shortener", "url-shortener-svc:80"), "앱은 확인 파드 지표로 본다")
         for bad in ("kube-prometheus-stack-alertmanager:http-web", "kube-prometheus-stack-alertmanager:8080",
                     "kube-prometheus-stack-grafana:80", "kube-prometheus-stack-operator:443", "loki:9095",
                     "loki:3100", "loki:http-metrics", "loki-gateway:http-metrics"):
