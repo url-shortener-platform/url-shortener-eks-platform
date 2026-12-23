@@ -8,6 +8,7 @@ metadata:
   name: ops-eks-alerts
   namespace: monitoring
   labels:
+    release: kube-prometheus-stack   # Prometheus의 ruleSelector. 없으면 규칙을 읽지 않는다(12-23 EKS 실측)
     app.kubernetes.io/part-of: ops-agent
 spec:
   groups:
