@@ -51,9 +51,29 @@ AI CI 전달기의 GitHub Actions 읽기 토큰 원본은 같은 디렉터리의
 
 ops-agent 6단계의 AWS 세션은 아래 명령으로 켜고 끈다. 2~7절, 8-1~8-3절, 9절, 11절의 설치를 같은 원본·같은 순서로 하고, 단계마다 준비됐는지 확인한다. 명령은 모두 사용자 터미널에서 돌린다. 2절 이후의 손 명령은 원리 설명과, 한 단계만 따로 고칠 때 쓴다.
 
+신원은 둘로 나눈다. **인프라(Terraform·DNS·ECR)는 root 로그인, 클러스터(kubectl·Hermes 자격)는 IAM 사용자 `urlshortener-operator`다.** AWS는 root의 AssumeRole을 막고, root는 EKS 접근 항목에 넣지 않는다([계정 이전 기록](aws-account-migration-2026-11.md)).
+
+| 프로필 | 쓰는 곳 | 로그인 |
+| --- | --- | --- |
+| `urlshortener-terraform` | Terraform과 AWS 조회. `credential_process`로 `urlshortener-new`의 임시 자격을 받는다. Terraform 1.14.7의 S3 backend는 `aws login` 프로필을 직접 읽지 못한다 | `aws login --profile urlshortener-new` (root) |
+| `urlshortener-operator` | `ops-power.sh`가 kubectl 토큰과 Hermes 역할에만 쓴다. 명령에 따로 적지 않는다 | `aws login --profile urlshortener-operator` (브라우저의 root는 먼저 로그아웃) |
+| `urlshortener-readonly` | `ops-power.sh down` 마지막의 잔존 점검 | `aws login --profile urlshortener-readonly` (끄기 전에) |
+
+처음 한 번, 또는 `plat-main`을 새로 복제했을 때:
+
 ~~~bash
-export AWS_PROFILE=urlshortener-new TF_VAR_environment=practice
+aws configure set credential_process "aws configure export-credentials --profile urlshortener-new --format process" --profile urlshortener-terraform
+aws configure set region ap-northeast-2 --profile urlshortener-terraform
+AWS_PROFILE=urlshortener-terraform terraform -chdir=/Users/jounghyeon/dev/plat-main/terraform init -input=false -backend-config=backend.new-account.practice.hcl -lockfile=readonly
+~~~
+
+세션마다. 가드 두 줄이 모두 통과한 뒤에 다음으로 간다:
+
+~~~bash
+export AWS_PROFILE=urlshortener-terraform TF_VAR_environment=practice
 cd /Users/jounghyeon/dev/ops-agent
+python3 bin/aws-guard.py tf /Users/jounghyeon/dev/plat-main/terraform
+python3 bin/aws-guard.py cluster /Users/jounghyeon/dev/plat-main/terraform
 bin/ops-apply.sh --tfdir /Users/jounghyeon/dev/plat-main/terraform
 bin/ops-power.sh up --tfdir /Users/jounghyeon/dev/plat-main/terraform
 bin/ops-power.sh down --tfdir /Users/jounghyeon/dev/plat-main/terraform
@@ -103,7 +123,7 @@ aws rds wait db-instance-available --db-instance-identifier urlshortener-postgre
 
 적용 후 RDS 상태뿐 아니라 6절의 Secret을 준비한 다음 실제 Primary·Replica DB 접속을 검증한다. `available`만으로 새 비밀번호의 인증 성공을 의미하지 않는다. 비밀번호 회전 절차와 `secretRevision` 롤아웃은 `docs/runbooks/32-rds-password-rotation.md`를 따른다.
 
-실습용 backend.practice.hcl을 운영 작업 디렉터리에서 -migrate-state와 함께 사용하지 않는다. 세부 내용은 31-terraform-remote-state.md와 32-rds-password-rotation.md를 따른다.
+실습용 backend 파일(새 계정은 backend.new-account.practice.hcl)을 운영 작업 디렉터리에서 -migrate-state와 함께 사용하지 않는다. 세부 내용은 31-terraform-remote-state.md와 32-rds-password-rotation.md를 따른다.
 
 ### 1-1. AI 이미지 등록 전용 Terraform root
 
