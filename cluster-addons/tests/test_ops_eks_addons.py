@@ -353,6 +353,14 @@ class OpsRulesTest(unittest.TestCase):
         self.doc = load(RULES)
         self.rules = {r["alert"]: r for g in self.doc["spec"]["groups"] for r in g["rules"]}
 
+    def test_every_rule_has_label_prometheus_selects(self):
+        """values의 ruleSelector: {}는 차트가 release=<Argo 앱 이름>으로 바꾼다. 라벨이 없으면 규칙을 조용히 읽지 않는다(12-23 실측)."""
+        release = load(ADDONS / "prometheus/application.yaml")["metadata"]["name"]
+        found = [d for p in sorted(ADDONS.glob("*/manifests/*.yaml")) for d in load_all(p) if d["kind"] == "PrometheusRule"]
+        self.assertEqual({d["metadata"]["name"] for d in found}, {"ops-eks-alerts", "ops-probe"})
+        for d in found:
+            self.assertEqual(d["metadata"]["labels"].get("release"), release, d["metadata"]["name"])
+
     def test_rule_shape(self):
         self.assertEqual((self.doc["kind"], self.doc["metadata"]["namespace"]), ("PrometheusRule", "monitoring"))
         self.assertEqual(set(self.rules), {"OpsVolumeUsageHigh", "OpsApiMemoryHigh", "OpsApiDown"})
