@@ -7,6 +7,8 @@ pull_request에서 base.sha 쪽 코드로 돌고, PR에서는 카탈로그에 �
 V6(ops-agent 6단계-1 C1·C2): 요청서는 새로 추가만(지우기는 취소로 허용, 바꾸기·이름 변경 금지), PR당 하나, 키는 정해진 6개만,
   request_id는 파일 이름과 같고, after·playbook은 카탈로그 followups 안, until_hours는 1~max_hours,
   after가 가리키는 값 파일이 같은 PR에서 바뀌어야 한다. 실행해도 되는지는 ops-exec가 병합 뒤 다시 판정한다.
+  dev 맞추기 PR은 V6만 보지 않는다: main에 쌓인 요청서가 한꺼번에 들어오는데, 내용은 이미 main 검토를 거쳤고
+  후속 작업은 main push에서만 시작한다. ops-scope S7 조건이 모두 확인된 PR만이고(verified_sync), V1~V4는 그대로 본다.
 """
 from __future__ import annotations
 
@@ -19,6 +21,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import catalog as c  # noqa: E402
+import scope as sc  # noqa: E402
 
 DATA_PATTERNS = ["ops/surface/**", "ops/requests/**", "terraform/surface.auto.tfvars.json", "terraform/*/surface.auto.tfvars.json"]
 REQUEST_RE = re.compile(r"^ops/requests/(op-[0-9a-f]{8})\.json$")
@@ -69,15 +72,27 @@ def followup_errors(cat: Dict[str, Any], f: Dict[str, Any], read_head: Callable[
     return out
 
 
+def verified_sync(cat: Dict[str, Any], pr: Dict[str, Any], head_sha: str, on_main: Callable[[str], bool]) -> bool:
+    """main 커밋을 그대로 dev에 넣는 맞추기 PR로 확인됐는가. 하나라도 확인하지 못하면 False(V6을 그대로 본다).
+    조건은 ops-scope와 같은 판정(scope.judge의 S1·S2·S7)을 쓴다. head_sha는 이 검사가 붙는 커밋으로,
+    그 사이 PR head가 바뀌었으면 확인하지 못한 것으로 본다."""
+    head = pr.get("head") or {}
+    if not (head.get("ref") or "").startswith("sync/") or head.get("sha") != head_sha:
+        return False
+    kind, out = sc.judge(cat, pr, [], on_main=on_main(head_sha))
+    return kind == "app" and not out
+
+
 def evaluate(cat: Dict[str, Any], files: List[Dict[str, Any]], read_head: Callable[[str], Optional[str]],
-             read_base: Callable[[str], Optional[str]]) -> Dict[str, Any]:
+             read_base: Callable[[str], Optional[str]], sync: bool = False) -> Dict[str, Any]:
+    """sync: verified_sync로 확인된 맞추기 PR이면 참. V6만 빼고 나머지 규칙은 같다."""
     findings: List[Dict[str, Any]] = []
     overlay: Dict[str, str] = {}
     skipped: List[str] = []
     roots = set()
     changed = [f.get("filename", "") for f in files if f.get("status") in ("added", "modified")]
     requests = [f for f in files if c.any_match(f.get("filename", ""), ["ops/requests/**"]) and f.get("status") != "removed"]
-    if len(requests) > 1:
+    if len(requests) > 1 and not sync:
         findings.append(c.finding("V6", "ops/requests", "후속 요청서는 PR당 하나", None))
     for f in files:
         name, status = f.get("filename", ""), f.get("status", "")
@@ -102,12 +117,13 @@ def evaluate(cat: Dict[str, Any], files: List[Dict[str, Any]], read_head: Callab
             if cat["surfaces"][name].get("root"):
                 roots.add(cat["surfaces"][name]["root"])
         elif c.any_match(name, ["ops/requests/**"]):
-            findings += followup_errors(cat, f, read_head, changed)
+            findings += [e for e in followup_errors(cat, f, read_head, changed) if not (sync and e["rule"] == "V6")]
         elif c.any_match(name, DATA_PATTERNS):
             findings.append(c.finding("V1", name, "카탈로그에 없는 값 파일", sorted(cat["surfaces"])))
         else:
             skipped.append(name)
-    return {"findings": findings, "overlay": overlay, "roots": sorted(roots), "skipped": skipped}
+    return {"findings": findings, "overlay": overlay, "roots": sorted(roots), "skipped": skipped,
+            "synced_requests": len(requests) if sync else 0}
 
 
 def summary(res: Dict[str, Any]) -> str:
@@ -116,6 +132,8 @@ def summary(res: Dict[str, Any]) -> str:
         lines.append("검사한 값 파일: " + ", ".join(f"`{p}`" for p in res["overlay"]))
     if res["skipped"]:
         lines.append(f"값 파일이 아닌 변경 {len(res['skipped'])}개: 값 검사 대상 아님(코드는 CODEOWNERS 승인·C03이 다룸)")
+    if res["synced_requests"]:
+        lines.append(f"dev 맞추기 PR(S7 확인): main에 이미 있는 후속 요청서 {res['synced_requests']}개는 V6을 보지 않음")
     if not res["findings"]:
         lines.append("거절 0건")
     else:
@@ -137,7 +155,8 @@ def main() -> int:
         fp = work / p
         return fp.read_text(encoding="utf-8") if fp.is_file() else None
 
-    res = evaluate(cat, gh.pr_files(repo, number), lambda p: gh.file_at(repo, p, head_sha), read_base)
+    sync = verified_sync(cat, gh.pr(repo, number), head_sha, lambda sha: gh.contains(repo, "main", sha))
+    res = evaluate(cat, gh.pr_files(repo, number), lambda p: gh.file_at(repo, p, head_sha), read_base, sync)
     for p, text in res["overlay"].items():  # base 코드 위에 PR의 값 파일만 얹는다
         (work / p).parent.mkdir(parents=True, exist_ok=True)
         (work / p).write_text(text, encoding="utf-8")
