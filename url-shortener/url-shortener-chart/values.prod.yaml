@@ -5,7 +5,7 @@ api:
     enabled: true # Argo CD PostSync Job이 클러스터 내부에서 배포를 검증
   image:
     repository: 764428911194.dkr.ecr.ap-northeast-2.amazonaws.com/urlshortener
-    tag: sha-e3a18a5
+    tag: sha-1e4da72
     pullPolicy: IfNotPresent
   env:
     appEnv: production
