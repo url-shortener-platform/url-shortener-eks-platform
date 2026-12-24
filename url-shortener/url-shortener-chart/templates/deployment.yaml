@@ -19,6 +19,8 @@ spec:
       labels:
         app: {{ .Release.Name }}-api
     spec:
+      # 앱은 쿠버네티스 API를 부르지 않는다. 쓰지 않는 서비스 계정 토큰을 파드에 넣지 않는다(6단계-4 G2)
+      automountServiceAccountToken: false
       {{- if .Values.api.topologySpread.enabled }}
       topologySpreadConstraints:
         - maxSkew: 1
