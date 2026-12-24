@@ -17,11 +17,31 @@ variables {
   expected_account_id = "123456789012"
 }
 
-run "current_file_makes_no_records" {
+# 지금 값 파일은 운영 중에 바뀐다(AI PR이 레코드를 넣고 뺀다). 그래서 레코드 수는 고정 입력으로만 단언하고,
+# 지금 값 파일은 "검증을 통과해 plan이 되고, 레코드가 하나도 빠지지 않는다"만 본다(12-17: 레코드가 있으면 main push 시험이 실패하던 것).
+run "empty_records_make_none" {
   command = plan
+  variables {
+    dns_records = {}
+  }
   assert {
     condition     = length(aws_route53_record.alias) == 0 && length(aws_route53_record.plain) == 0
-    error_message = "지금 값 파일(빈 목록)은 레코드를 하나도 만들지 않아야 합니다."
+    error_message = "빈 목록은 레코드를 하나도 만들지 않아야 합니다."
+  }
+}
+
+run "current_file_plans_every_record" {
+  command = plan
+  assert {
+    condition     = length(aws_route53_record.alias) + length(aws_route53_record.plain) == length(var.dns_records)
+    error_message = "지금 값 파일의 레코드가 하나도 빠지지 않고 plan에 들어가야 합니다."
+  }
+  assert {
+    condition = alltrue(concat(
+      [for r in values(aws_route53_record.alias) : r.zone_id == "ZTESTSUBZONE" && endswith(r.name, ".ops.bidservice.store")],
+      [for r in values(aws_route53_record.plain) : r.zone_id == "ZTESTSUBZONE" && endswith(r.name, ".ops.bidservice.store")]
+    ))
+    error_message = "지금 값 파일의 레코드는 모두 하위 존(ops.bidservice.store) 안이어야 합니다."
   }
 }
 

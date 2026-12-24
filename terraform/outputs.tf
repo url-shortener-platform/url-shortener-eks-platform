@@ -106,3 +106,35 @@ output "rds_replica_endpoint" {
   description = "RDS Read Replica 엔드포인트 (host:port)"
   value       = module.rds_replica.db_instance_endpoint
 }
+# --- 접근 부여(ops-agent 6단계-2b) ------------------------
+output "access_grant_function_name" {
+  description = "부여 함수 이름(access-apply.yml, 6-2c)"
+  value       = module.access.grant_function_name
+}
+
+output "access_apply_role_arn" {
+  description = "access-apply 환경 job의 역할(플랫폼 저장소 변수 ACCESS_APPLY_ROLE_ARN, 6-2c)"
+  value       = module.access.apply_role_arn
+}
+
+output "access_bastion_public_ip" {
+  description = "접근 bastion 공인 IP(꺼져 있으면 null). 보고·문서에는 가려 쓴다"
+  value       = module.access.bastion_public_ip
+}
+
+output "access_revoke_alarm_name" {
+  description = "회수 실패 알람 이름"
+  value       = module.access.revoke_alarm_name
+}
+
+output "access_ops_exec_role_arns" {
+  description = "ops-exec 역할(access: ops-access.yml, sweep: ops-sweep.yml). ops-exec 저장소 변수에 넣는다(6-2c)"
+  value       = module.access.ops_exec_role_arns
+}
+
+# 6단계-3d: EKS 접근 역할 3개(이름 고정). ops-hermes-eks-read는 사용자가 세션 0에서
+# ~/.local/share/ops-agent/aws/hermes-eks-role.arn에 둔다(ops-power.py up). 나머지 둘은 ops-exec 저장소 비밀 EKS_ACT_ROLE_ARN·EKS_VERIFY_ROLE_ARN(6-3g).
+output "ops_eks_role_arns" {
+  description = "EKS 접근 역할 ARN(이름 → ARN). 클러스터 권한은 접근 항목의 kubernetes_groups → RBAC만, IAM 권한은 조치·검증 역할의 이 클러스터 DescribeCluster 하나뿐"
+  value       = { for name, role in aws_iam_role.eks_ops : name => role.arn }
+}

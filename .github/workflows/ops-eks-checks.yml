@@ -1,0 +1,85 @@
+name: ops EKS 접근·애드온 시험
+
+# ops-agent 6단계-3d: EKS 접근 역할·접근 항목·노드 SG 규칙(terraform/eks_access.tf·main.tf)과
+# 클러스터 애드온(ops-access RBAC·storage·loki·alloy·ops-rules·ops-probe)을 바꾸는 PR에서 시험한다. 비밀값·AWS·클러스터 접속 없음.
+on:
+  pull_request:
+    paths:
+      - 'terraform/*.tf'
+      - 'terraform/tests/**'
+      - 'terraform/.terraform.lock.hcl'
+      - 'cluster-addons/ops-access/**'
+      - 'cluster-addons/storage/**'
+      - 'cluster-addons/loki/**'
+      - 'cluster-addons/alloy/**'
+      - 'cluster-addons/ops-rules/**'
+      - 'cluster-addons/ops-probe/**'
+      - 'cluster-addons/tests/**'
+      - 'cluster-addons/prometheus/application.yaml'
+      - 'url-shortener/url-shortener-chart/values.yaml'
+      - 'url-shortener/url-shortener-chart/values.prod.yaml'
+      - 'url-shortener/url-shortener-chart/templates/networkpolicy.yaml'
+      - 'url-shortener/url-shortener-chart/templates/prometheusrule.yaml'
+      - '.github/workflows/ops-eks-checks.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'terraform/*.tf'
+      - 'terraform/tests/**'
+      - 'cluster-addons/ops-access/**'
+      - 'cluster-addons/storage/**'
+      - 'cluster-addons/loki/**'
+      - 'cluster-addons/alloy/**'
+      - 'cluster-addons/ops-rules/**'
+      - 'cluster-addons/ops-probe/**'
+      - 'cluster-addons/tests/**'
+      - 'cluster-addons/prometheus/application.yaml'
+      - 'url-shortener/url-shortener-chart/values.yaml'
+      - 'url-shortener/url-shortener-chart/values.prod.yaml'
+      - 'url-shortener/url-shortener-chart/templates/networkpolicy.yaml'
+      - 'url-shortener/url-shortener-chart/templates/prometheusrule.yaml'
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: 고정 promtool(Prometheus 3.11.2 = kube-prometheus-stack 83.7.0의 Prometheus) 준비
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/prom"
+          curl -fsSL -o "$RUNNER_TEMP/prom/p.tar.gz" https://github.com/prometheus/prometheus/releases/download/v3.11.2/prometheus-3.11.2.linux-amd64.tar.gz
+          echo "f643ea1ee90d109329302d27bddb1fb2e52655b1fa84e9e26f9a6f340da144a6  $RUNNER_TEMP/prom/p.tar.gz" | sha256sum --check --status
+          tar -xzf "$RUNNER_TEMP/prom/p.tar.gz" -C "$RUNNER_TEMP/prom" --strip-components=1 prometheus-3.11.2.linux-amd64/promtool
+      - name: 고정 blackbox exporter(ops-probe 이미지와 같은 v0.30.0) 준비
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bb"
+          curl -fsSL -o "$RUNNER_TEMP/bb/b.tar.gz" https://github.com/prometheus/blackbox_exporter/releases/download/v0.30.0/blackbox_exporter-0.30.0.linux-amd64.tar.gz
+          echo "91a606bba48670aa51ec451180758c9ceaf64beacfc4fc7b717b74a25338845c  $RUNNER_TEMP/bb/b.tar.gz" | sha256sum --check --status
+          tar -xzf "$RUNNER_TEMP/bb/b.tar.gz" -C "$RUNNER_TEMP/bb" --strip-components=1 blackbox_exporter-0.30.0.linux-amd64/blackbox_exporter
+      - name: RBAC·SC·Loki·Alloy·합성 요청 정적 검사, I7·I8·api 전체 다운 promtool 시험, terraform 접근 경계(텍스트)
+        env:
+          OPS_PROMTOOL: ${{ runner.temp }}/prom/promtool
+          OPS_BLACKBOX: ${{ runner.temp }}/bb/blackbox_exporter
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --require-hashes --only-binary=:all: -r ops/checks/requirements.lock
+          "$RUNNER_TEMP/venv/bin/python" -m unittest discover -s cluster-addons/tests -v
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.14.7
+          terraform_wrapper: false
+      - name: 핵심 root 가짜 provider 시험(노드 SG 규칙·역할 신뢰·IAM 권한·접근 항목 그룹, AWS 접속 없음)
+        working-directory: terraform
+        run: |
+          terraform init -backend=false -lockfile=readonly -input=false
+          terraform test

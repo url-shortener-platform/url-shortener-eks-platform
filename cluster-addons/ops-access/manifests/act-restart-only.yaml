@@ -1,0 +1,66 @@
+# ops-exec-act 그룹(prod 조치 역할 ops-exec-eks-act)의 Deployment 수정은 재시작 표시만 허용한다(ops-agent 6단계-3d 검토 Q3).
+# RBAC의 patch는 내용을 좁히지 못해, 그대로 두면 이미지·명령·env(secretKeyRef)·볼륨·서비스 계정(IRSA·Pod Identity)·
+# hostNetwork·replicas를 바꿀 수 있다(파드 생성과 같은 힘). Argo selfHeal은 Git이 관리하지 않는 필드를 되돌리지 않고,
+# url-shortener 앱은 replicas 차이를 무시한다. 그래서 API 서버 입구에서 막는다(ValidatingAdmissionPolicy, k8s 1.30 GA).
+# - 대상: 요청자 그룹에 ops-exec-act가 있을 때만(matchConditions). Argo·사람·다른 주체에는 영향 0.
+# - 허용: 파드 템플릿 주석 kubectl.kubernetes.io/restartedAt(필수)·ops-exec/request-id만 바뀌는 수정
+#   (ops-exec playbooks/rolling-restart.yml이 이 둘을 patch한다). 그 밖의 spec·라벨·주석·finalizer 변경은 거부.
+# - 식 오류도 거부(failurePolicy: Fail). 이 그룹의 재시작만 실패하고 다른 것은 영향 없다.
+# 실물 확인(세션 1): 재시작 patch 통과, 이미지·replicas 바꾸는 patch는 이 정책 메시지로 거부.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ops-exec-act-restart-only
+  labels:
+    app.kubernetes.io/part-of: ops-agent
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [apps]
+        apiVersions: ["*"]
+        operations: [UPDATE]
+        resources: [deployments]
+  matchConditions:
+    - name: ops-exec-act-group
+      expression: "'ops-exec-act' in request.userInfo.groups"
+  variables:
+    - name: newAnn
+      expression: "object.spec.template.metadata.?annotations.orValue({})"
+    - name: oldAnn
+      expression: "oldObject.spec.template.metadata.?annotations.orValue({})"
+  validations:
+    - expression: "object.spec.template.spec == oldObject.spec.template.spec"
+      message: "ops-exec-act: 파드 명세(이미지·명령·env·볼륨·서비스 계정)는 바꿀 수 없다"
+    - expression: >-
+        object.spec.replicas == oldObject.spec.replicas &&
+        object.spec.selector == oldObject.spec.selector &&
+        object.spec.strategy == oldObject.spec.strategy &&
+        object.spec.?paused.orValue(false) == oldObject.spec.?paused.orValue(false) &&
+        object.spec.?minReadySeconds.orValue(0) == oldObject.spec.?minReadySeconds.orValue(0) &&
+        object.spec.?revisionHistoryLimit.orValue(10) == oldObject.spec.?revisionHistoryLimit.orValue(10) &&
+        object.spec.?progressDeadlineSeconds.orValue(600) == oldObject.spec.?progressDeadlineSeconds.orValue(600)
+      message: "ops-exec-act: replicas·selector·strategy·paused 등 배포 설정은 바꿀 수 없다"
+    - expression: >-
+        object.spec.template.metadata.?labels.orValue({}) == oldObject.spec.template.metadata.?labels.orValue({}) &&
+        object.metadata.?labels.orValue({}) == oldObject.metadata.?labels.orValue({}) &&
+        object.metadata.?annotations.orValue({}) == oldObject.metadata.?annotations.orValue({}) &&
+        object.metadata.?finalizers.orValue([]) == oldObject.metadata.?finalizers.orValue([]) &&
+        object.metadata.?ownerReferences.orValue([]) == oldObject.metadata.?ownerReferences.orValue([])
+      message: "ops-exec-act: 라벨·배포 주석·finalizer·소유자는 바꿀 수 없다"
+    - expression: >-
+        'kubectl.kubernetes.io/restartedAt' in variables.newAnn &&
+        variables.newAnn.all(k, k in ['kubectl.kubernetes.io/restartedAt', 'ops-exec/request-id'] ||
+          (k in variables.oldAnn && variables.oldAnn[k] == variables.newAnn[k])) &&
+        variables.oldAnn.all(k, k in variables.newAnn)
+      message: "ops-exec-act: 파드 템플릿 주석은 restartedAt·ops-exec/request-id만 바꿀 수 있다(재시작만)"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ops-exec-act-restart-only
+  labels:
+    app.kubernetes.io/part-of: ops-agent
+spec:
+  policyName: ops-exec-act-restart-only
+  validationActions: [Deny]

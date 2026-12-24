@@ -64,11 +64,10 @@ alertmanager:
     secrets:
       - alertmanager-slack-secret   # Webhook URL이 담긴 Secret을 Pod에 마운트
       - alertmanager-heartbeat-secret   # Heartbeat Secret을 Pod에 마운트
-      - ai-ops-alertmanager-auth   # 내부 AI 수신기의 인증값·CA 파일
+      - alert-sender   # ops-agent 알람 봇 토큰·IRM URL·채널 템플릿 파일
 
-  # WF11(2026-11-25): wf03/prepare.py로 legacy-values.yaml에서 생성한 전환 설정이다.
-  # 직접 고치지 말고 prepare.py --event-service ai-ops-events.ai-ops.svc --source-alias eks-seoul로 다시 만든다.
-  # 시험(test_live_values_*)이 이 블록과 생성 결과의 일치를 강제한다.
+  # ops-agent 6단계-3e(2026-12-22): wf03/prepare.py --mode prod가 legacy-values.yaml에서 만든 설정이다.
+  # 직접 고치지 말고 wf03/README.md의 명령으로 다시 만든다. 시험(test_live_values_*)이 생성 결과와의 일치를 강제한다.
   config:
     global:
       resolve_timeout: 5m
@@ -82,12 +81,31 @@ alertmanager:
       - matchers:
         - alertname="Watchdog"
         receiver: heartbeat-receiver
+        group_by:
+        - alertname
         group_wait: 0s
-        group_interval: 5m
-        repeat_interval: 5m
-      - receiver: slack-notifications
+        group_interval: 1m
+        repeat_interval: 50s
+      - matchers:
+        - ai_ops="enabled"
+        receiver: ops-prod-alerts
         continue: true
-      - receiver: ai-events
+        group_by:
+        - alertname
+        - namespace
+        group_wait: 15s
+        group_interval: 1m
+        repeat_interval: 4h
+      - matchers:
+        - ai_ops="enabled"
+        receiver: irm-oncall
+        group_by:
+        - alertname
+        - namespace
+        group_wait: 20m
+        group_interval: 5m
+        repeat_interval: 4h
+      - receiver: slack-notifications
     receivers:
     - name: 'null'
     - name: heartbeat-receiver
@@ -115,23 +133,36 @@ alertmanager:
           {{ template "wf03.notice" . }}
         send_resolved: true
         fallback: '경보 발생·해제 사실: 채널의 사건 참조와 상세 내용을 확인하세요.'
-        title_link: ''
+        title_link: '{{ "" }}'
         mrkdwn_in: []
         link_names: false
-    - name: ai-events
-      webhook_configs:
-      - url: https://ai-ops-events.ai-ops.svc:9443/v1/events
-        send_resolved: true
-        timeout: 5s
-        max_alerts: 32
+    - name: ops-prod-alerts
+      slack_configs:
+      - api_url: https://slack.com/api/chat.postMessage
         http_config:
           authorization:
             type: Bearer
-            credentials_file: /etc/alertmanager/secrets/ai-ops-alertmanager-auth/token
+            credentials_file: /etc/alertmanager/secrets/alert-sender/token
           follow_redirects: false
-          tls_config:
-            ca_file: /etc/alertmanager/secrets/ai-ops-alertmanager-auth/ca.crt
-            server_name: ai-ops-events.ai-ops.svc
+        channel: '{{ template "ops.prod.channel" . }}'
+        message_text: |-
+          {{ if eq .Status "firing" }}<@{{ template "ops.prod.agent" . }}> *🚨 알람 발생: {{ .CommonLabels.alertname }}*{{ else }}*✅ 알람 해소: {{ .CommonLabels.alertname }}*{{ end }}
+          *위치:* {{ .CommonLabels.namespace }} · {{ .CommonLabels.cluster_id }}
+          {{ with index (or .Alerts.Firing .Alerts) 0 }}*요약:* {{ .Annotations.summary | reReplaceAll "[<>]" "" }}
+          *시작:* {{ (.StartsAt | tz "Asia/Seoul").Format "15:04:05" }} KST
+          *지문:* `{{ .Fingerprint }}`{{ end }}{{ if gt (len .Alerts.Firing) 1 }}
+          *같은 묶음:* 발생 중 {{ len .Alerts.Firing }}건(위는 그중 하나){{ end }}
+        title: '{{ "" }}'
+        title_link: '{{ "" }}'
+        text: '{{ "" }}'
+        fallback: '{{ .CommonLabels.alertname }} {{ .Status }}'
+        send_resolved: true
+    - name: irm-oncall
+      webhook_configs:
+      - url_file: /etc/alertmanager/secrets/alert-sender/irm-url
+        send_resolved: true
+        max_alerts: 50
+        timeout: 10s
     inhibit_rules:
     - source_matchers:
       - severity="critical"
@@ -142,3 +173,5 @@ alertmanager:
       - namespace
       - pod
       - service
+    templates:
+    - /etc/alertmanager/secrets/alert-sender/ops-prod.tmpl

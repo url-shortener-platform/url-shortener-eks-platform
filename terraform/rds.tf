@@ -22,6 +22,26 @@ resource "aws_security_group" "rds" {
     security_groups = [module.eks.node_security_group_id] # RDS SG에서 TCP 5432 인바운드를 ‘EKS 노드 SG’라는 소스에만 허용해서 접근 대상을 EKS로 한정한다는 의미.
   }
 
+  # 접근 bastion(ops-agent 6단계-2b)에서 오는 5432. 고정 규칙이다. bastion이 꺼져 있으면 오는 연결이 없다.
+  # 요청자는 bastion에서 RDS 주소의 5432로만 터널을 열 수 있다(bastion sshd PermitOpen).
+  # SG 설명은 그대로 둔다(설명을 바꾸면 SG가 교체된다).
+  ingress {
+    description     = "PostgreSQL from ops access bastion"
+    from_port       = 5432
+    to_port         = 5432
+    protocol        = "tcp"
+    security_groups = [module.access.bastion_security_group_id]
+  }
+
+  # 접근 DB 전용 함수(ops-agent 6단계-2e, VPC 안 Lambda)에서 오는 5432. 관리 계정으로 요청 계정을 만들고 닫는다.
+  ingress {
+    description     = "PostgreSQL from ops access DB functions"
+    from_port       = 5432
+    to_port         = 5432
+    protocol        = "tcp"
+    security_groups = [module.access.db_function_security_group_id]
+  }
+
   # 아웃바운드 규칙: RDS에서 모든 포트로 외부로 접근 허용
   egress {
     from_port   = 0 # 모든 포트
