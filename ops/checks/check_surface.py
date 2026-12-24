@@ -3,12 +3,16 @@
 
 pull_request에서 base.sha 쪽 코드로 돌고, PR에서는 카탈로그에 있는 값 파일의 내용만 API로 받는다(코드 실행 없음).
 얹은 뒤 워크플로가 같은 폴더에서 terraform plan(값 검증 모듈)과 비용 검사를 돌린다.
-규칙 V1 카탈로그 밖 값 파일, V2 형식, V3 스키마, V4 늘리기만, V6 요청서(5단계 전 미수신).
+규칙 V1 카탈로그 밖 값 파일, V2 형식, V3 스키마, V4 늘리기만, V6 후속 요청서(ops/requests/op-<8자리>.json).
+V6(ops-agent 6단계-1 C1·C2): 요청서는 새로 추가만(지우기는 취소로 허용, 바꾸기·이름 변경 금지), PR당 하나, 키는 정해진 6개만,
+  request_id는 파일 이름과 같고, after·playbook은 카탈로그 followups 안, until_hours는 1~max_hours,
+  after가 가리키는 값 파일이 같은 PR에서 바뀌어야 한다. 실행해도 되는지는 ops-exec가 병합 뒤 다시 판정한다.
 """
 from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -17,6 +21,52 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import catalog as c  # noqa: E402
 
 DATA_PATTERNS = ["ops/surface/**", "ops/requests/**", "terraform/surface.auto.tfvars.json", "terraform/*/surface.auto.tfvars.json"]
+REQUEST_RE = re.compile(r"^ops/requests/(op-[0-9a-f]{8})\.json$")
+REQUEST_KEYS = {"version", "request_id", "after", "playbook", "args", "until_hours"}
+ARG_TEXT_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+
+
+def followup_errors(cat: Dict[str, Any], f: Dict[str, Any], read_head: Callable[[str], Optional[str]],
+                    changed: List[str]) -> List[Dict[str, Any]]:
+    """후속 요청서 한 파일의 형식 검사(V6). 지우기는 후속 작업 취소라 허용한다."""
+    name, status = f.get("filename", ""), f.get("status", "")
+    rules = cat.get("followups") or {}
+    m = REQUEST_RE.match(name)
+    if not m:
+        return [c.finding("V6", name, "요청서 이름은 ops/requests/op-<요청 번호 8자리>.json", None)]
+    if status == "removed":
+        return []
+    if status != "added":
+        return [c.finding("V6", name, "요청서는 새로 추가만(바꾸기·이름 변경 금지)", None)]
+    text = read_head(name)
+    try:
+        data = json.loads(text) if text is not None else None
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        return [c.finding("V2", name, "요청서가 JSON 객체가 아님", None)]
+    out: List[Dict[str, Any]] = []
+    if set(data) != REQUEST_KEYS:
+        out.append(c.finding("V6", f"{name}:keys", "요청서 키는 정해진 6개만", sorted(REQUEST_KEYS)))
+    if data.get("version") != 1 or isinstance(data.get("version"), bool):
+        out.append(c.finding("V6", f"{name}:version", "version은 1", [1]))
+    if data.get("request_id") != m.group(1):
+        out.append(c.finding("V6", f"{name}:request_id", "request_id가 파일 이름과 다름", [m.group(1)]))
+    after = rules.get("after") or {}
+    if data.get("after") not in after:
+        out.append(c.finding("V6", f"{name}:after", "카탈로그에 없는 앞 작업", sorted(after)))
+    elif after[data["after"]] not in changed:
+        out.append(c.finding("V6", f"{name}:after", "앞 작업의 값 파일이 같은 PR에서 바뀌지 않음", [after[data["after"]]]))
+    if data.get("playbook") not in (rules.get("playbooks") or []):
+        out.append(c.finding("V6", f"{name}:playbook", "후속으로 부를 수 없는 playbook", rules.get("playbooks") or []))
+    args = data.get("args")
+    if not isinstance(args, dict) or len(args) > 8 or not all(
+            isinstance(k, str) and isinstance(v, str) and ARG_TEXT_RE.match(k) and ARG_TEXT_RE.match(v) for k, v in args.items()):
+        out.append(c.finding("V6", f"{name}:args", "args는 짧은 문자열 이름·값 8개 이하", None))
+    hours, top = data.get("until_hours"), int(rules.get("max_hours") or 24)
+    if not isinstance(hours, int) or isinstance(hours, bool) or not 1 <= hours <= top:
+        out.append(c.finding("V6", f"{name}:until_hours", f"until_hours는 1~{top}", [1, top]))
+    return out
 
 
 def evaluate(cat: Dict[str, Any], files: List[Dict[str, Any]], read_head: Callable[[str], Optional[str]],
@@ -25,6 +75,10 @@ def evaluate(cat: Dict[str, Any], files: List[Dict[str, Any]], read_head: Callab
     overlay: Dict[str, str] = {}
     skipped: List[str] = []
     roots = set()
+    changed = [f.get("filename", "") for f in files if f.get("status") in ("added", "modified")]
+    requests = [f for f in files if c.any_match(f.get("filename", ""), ["ops/requests/**"]) and f.get("status") != "removed"]
+    if len(requests) > 1:
+        findings.append(c.finding("V6", "ops/requests", "후속 요청서는 PR당 하나", None))
     for f in files:
         name, status = f.get("filename", ""), f.get("status", "")
         if name in cat["surfaces"]:
@@ -48,7 +102,7 @@ def evaluate(cat: Dict[str, Any], files: List[Dict[str, Any]], read_head: Callab
             if cat["surfaces"][name].get("root"):
                 roots.add(cat["surfaces"][name]["root"])
         elif c.any_match(name, ["ops/requests/**"]):
-            findings.append(c.finding("V6", name, "후속 실행 요청서는 5단계(요청 상태 Issue) 전에는 받지 않음", None))
+            findings += followup_errors(cat, f, read_head, changed)
         elif c.any_match(name, DATA_PATTERNS):
             findings.append(c.finding("V1", name, "카탈로그에 없는 값 파일", sorted(cat["surfaces"])))
         else:

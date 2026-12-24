@@ -165,3 +165,13 @@ scope:
 cost:
   approve_over_usd: 10
   reject_over_usd: 50
+
+# 인프라 뒤 서버 작업(C1·C2, ops-agent 6단계-1). AI App PR이 값 파일과 함께 ops/requests/<요청 번호>.json을 넣으면,
+# 병합 뒤 그 값의 apply가 실제로 반영됐을 때 ops-exec가 정해진 실행(ops-run)을 한 번 부른다(.github/workflows/followup.yml).
+# 여기서는 요청서 형식만 본다(V6). 실행해도 되는지(확인 코드·main·기한·반영 기록)는 ops-exec ops-run이 다시 판정한다.
+# after: 앞 작업 이름 → 같은 PR에서 바뀌어야 하는 값 파일. playbooks: 후속으로 부를 수 있는 것(ops-exec 카탈로그 followup과 같게).
+followups:
+  after:
+    dns-apply: terraform/dns/surface.auto.tfvars.json
+  playbooks: [noop]
+  max_hours: 24

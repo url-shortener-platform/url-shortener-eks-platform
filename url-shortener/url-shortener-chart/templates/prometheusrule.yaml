@@ -5,6 +5,8 @@
 {{- range $k := list "high_error_rate_ratio" "high_error_rate_for" "cache_hit_rate_min" "cache_hit_rate_for" "cache_error_ratio" "cache_error_for" "db_p99_seconds" "db_p99_for" "api_p95_seconds" "api_p95_for" }}
 {{- if not (hasKey $a $k) }}{{ fail (printf "ops-alerts.json에 %s 없음" $k) }}{{ end }}
 {{- end }}
+{{- /* 최소 트래픽 조건은 "사용자 요청 초당 1건 초과"다. 늘 보내는 합성 요청(ops-probe)만큼 더해 그 뜻을 지킨다. */}}
+{{- $minRps := addf 1 .Values.monitoring.syntheticRps }}
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
@@ -40,7 +42,7 @@ spec:
               namespace={{ .Release.Namespace | quote }},
               service={{ printf "%s-svc" .Release.Name | quote }},
               path!~"/healthz|/readyz"
-            }[5m])) > 1
+            }[5m])) > {{ $minRps }}
           for: {{ $a.high_error_rate_for }}    # 이 시간 동안 지속될 때만 알림 발송
           labels:
             {{- include "url-shortener.aiOpsLabels" . | nindent 12 }}
@@ -77,7 +79,7 @@ spec:
               (sum(rate(cache_miss_total{
                 namespace={{ .Release.Namespace | quote }},
                 service={{ printf "%s-svc" .Release.Name | quote }}}[5m])) or vector(0))
-            ) > 1
+            ) > {{ $minRps }}
           for: {{ $a.cache_hit_rate_for }}
           labels:
             {{- include "url-shortener.aiOpsLabels" . | nindent 12 }}
@@ -103,7 +105,7 @@ spec:
             and
             sum(rate(cache_operation_total{
               namespace={{ .Release.Namespace | quote }},
-              service={{ printf "%s-svc" .Release.Name | quote }}}[5m])) > 1
+              service={{ printf "%s-svc" .Release.Name | quote }}}[5m])) > {{ $minRps }}
           for: {{ $a.cache_error_for }}
           labels:
             {{- include "url-shortener.aiOpsLabels" . | nindent 12 }}

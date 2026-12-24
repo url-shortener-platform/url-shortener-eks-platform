@@ -188,3 +188,18 @@ resource "aws_iam_role_policy" "dns" {
   role   = aws_iam_role.dns.id
   policy = data.aws_iam_policy_document.write.json
 }
+
+# ---------- 접근 부여 함수 로그(ops-agent 6단계-2c, 결정 A) ----------
+# 부여 함수는 핵심 인프라와 함께 생기고 지워지지만, 누가 언제 어떤 요청으로 접근을 받았는지는 상시 남긴다.
+# 핵심 root의 modules/access가 이 이름으로 찾아 함수 logging_config에 쓴다(없으면 핵심 plan이 멈춘다).
+resource "aws_cloudwatch_log_group" "access_grant" {
+  name              = "/ops/access/grant"
+  retention_in_days = var.access_log_retention_days
+}
+
+# DB 전용 함수 셋(create·revoke·sweep, 6-2e)의 로그. 관리 계정이 무엇을 만들고 닫았는지의 감사 기록이다.
+# 핵심 root의 modules/access가 이 이름으로 찾는다(없으면 핵심 plan이 멈춘다).
+resource "aws_cloudwatch_log_group" "access_db" {
+  name              = "/ops/access/db"
+  retention_in_days = var.access_log_retention_days
+}

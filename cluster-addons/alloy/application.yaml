@@ -1,0 +1,35 @@
+# ops-agent 6단계-3d: EKS Alloy. url-shortener 네임스페이스 파드 로그를 Kubernetes API로 읽어 Loki에 보낸다.
+# 차트 버전은 lab(ops-agent bin/target-up.sh)과 같은 1.16.0이다.
+# 설치: kubectl apply -f cluster-addons/alloy/application.yaml (loki 앱 뒤. 먼저 돌아도 Loki가 뜨면 다시 보낸다)
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: alloy
+  namespace: argocd
+spec:
+  project: default
+  sources:
+    - repoURL: https://grafana.github.io/helm-charts
+      chart: alloy
+      targetRevision: 1.16.0
+      helm:
+        valueFiles:
+          - $values/cluster-addons/alloy/values.yaml
+    - repoURL: https://github.com/url-shortener-platform/url-shortener-eks-platform.git
+      targetRevision: main
+      ref: values
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: monitoring
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+    retry:
+      limit: 10
+      backoff:
+        duration: 10s
+        factor: 2
+        maxDuration: 3m

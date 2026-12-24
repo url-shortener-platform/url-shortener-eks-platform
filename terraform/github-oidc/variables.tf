@@ -81,3 +81,9 @@ variable "job_workflow_ref_override" {
   type        = string
   default     = ""
 }
+
+variable "access_log_retention_days" {
+  description = "접근 부여 함수 로그 보관 일수(감사 기록, 6-2c)"
+  type        = number
+  default     = 90
+}

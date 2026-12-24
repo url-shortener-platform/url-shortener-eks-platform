@@ -15,16 +15,18 @@
 
 ## 작업 환경 분리
 
-운영과 실습은 다른 Git 작업 디렉터리, 다른 S3 key, 다른 `project_name`을 사용한다. 기존 운영 디렉터리에서 실습용 `backend.practice.hcl`로 `terraform init -migrate-state`를 실행하지 않는다. 그 명령은 운영 state를 실습 key로 복사할 수 있다.
+운영과 실습은 다른 Git 작업 디렉터리, 다른 S3 key, 다른 `project_name`을 사용한다. 기존 운영 디렉터리에서 실습용 backend 파일로 `terraform init -migrate-state`를 실행하지 않는다. 그 명령은 운영 state를 실습 key로 복사할 수 있다.
 
-새 작업 디렉터리에서 초기화할 때:
+새 작업 디렉터리에서 초기화할 때(지금 쓰는 새 계정):
 
 ```sh
 cd terraform
-terraform init -backend-config=backend.production.hcl
+terraform init -backend-config=backend.new-account.production.hcl
 # 실습용 별도 작업 디렉터리에서는 대신:
-# terraform init -backend-config=backend.practice.hcl
+# terraform init -backend-config=backend.new-account.practice.hcl
 ```
+
+`backend.production.hcl`과 `backend.practice.hcl`은 옛 계정의 버킷을 가리킨다. 새 계정 자격으로 쓰면 `AWS account ID not allowed`로 멈춘다.
 
 운영은 `environment=production`과 운영용 `project_name`을 사용한다. 실습은 `environment=practice`와 서로 다른 `project_name`을 지정한다. backend 설정 파일에는 자격 증명을 넣지 않는다. AWS 프로파일이나 역할을 통해 인증한다. `-backend-config`에 비밀값을 직접 넣으면 로컬 `.terraform` 디렉터리와 plan에 남을 수 있다.
 

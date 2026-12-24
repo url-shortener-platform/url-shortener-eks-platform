@@ -19,3 +19,13 @@ output "trusted_job_workflow_ref" {
 output "sub_zone_id" {
   value = data.aws_route53_zone.sub.zone_id
 }
+
+output "access_grant_log_group" {
+  description = "접근 부여 함수 로그 그룹(핵심 root modules/access가 이름으로 찾는다)"
+  value       = aws_cloudwatch_log_group.access_grant.name
+}
+
+output "access_db_log_group" {
+  description = "접근 DB 전용 함수 로그 그룹(핵심 root modules/access가 이름으로 찾는다, 6-2e)"
+  value       = aws_cloudwatch_log_group.access_db.name
+}

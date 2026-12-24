@@ -13,6 +13,8 @@ spec:
       helm:
         valueFiles:
           - $values/cluster-addons/prometheus/values.yaml
+          # ops-agent 6단계-3d: 알람 클러스터 이름표(externalLabels). values.yaml은 wf03 생성 결과라 따로 둔다.
+          - $values/cluster-addons/ops-rules/prometheus-values.yaml
     # $values는 이 Git 저장소의 루트이며, path 없이 values 파일만 제공한다.
     - repoURL: https://github.com/url-shortener-platform/url-shortener-eks-platform.git
       targetRevision: main

@@ -1,0 +1,119 @@
+# EKS Loki 값(ops-agent 6단계-3d). lab(ops-agent target/loki-values.yaml, 차트 7.7.0)을 기준으로 하고 다음만 다르다.
+# - 저장: PVC 10Gi, ops-gp3-expand(확장 가능 gp3·암호화). I7(OpsVolumeUsageHigh 85%·5분)이 이 PVC를 본다.
+# - 보관 7일: retention_period만으로는 지우지 않으므로 compactor 보관을 켠다(파일시스템 삭제 요청 저장소).
+# - 사용 통계 전송 끔(운영 클러스터에서 밖으로 나가는 통신을 줄인다).
+# - 자원: 요청을 조금 올리고 메모리 상한을 둔다(노드를 같이 쓰는 앱 보호).
+# PVC는 StatefulSet과 함께 지운다(차트 기본 Delete). ops-power.sh down이 앱 삭제 뒤 PVC 0을 확인한다.
+deploymentMode: SingleBinary
+loki:
+  auth_enabled: false
+  commonConfig:
+    replication_factor: 1
+  storage:
+    type: filesystem
+  schemaConfig:
+    configs:
+      - from: "2024-04-01"
+        store: tsdb
+        object_store: filesystem
+        schema: v13
+        index: {prefix: loki_index_, period: 24h}
+  limits_config:
+    retention_period: 168h
+  compactor:
+    retention_enabled: true
+    delete_request_store: filesystem
+  analytics:
+    reporting_enabled: false
+singleBinary:
+  replicas: 1
+  persistence:
+    enabled: true
+    size: 10Gi
+    storageClass: ops-gp3-expand
+    enableStatefulSetAutoDeletePVC: true
+    whenDeleted: Delete
+    whenScaled: Delete
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+    limits: {memory: 1Gi}
+backend: {replicas: 0}
+read: {replicas: 0}
+write: {replicas: 0}
+chunksCache: {enabled: false}
+resultsCache: {enabled: false}
+lokiCanary: {enabled: false}
+test: {enabled: false}
+minio: {enabled: false}
+sidecar:
+  rules:
+    enabled: false
+
+# 읽기 전용 gateway(검토 반영, 6-3d Q3). ops-agent-read 그룹의 services/proxy는 Loki 본체(loki:3100)가 아니라 이 gateway로만 간다.
+# Loki 본체는 GET /ingester/shutdown(기본 terminate=true)처럼 GET으로 상태를 바꾸는 경로가 있고, 차트 기본 gateway도
+# /ingester/·/flush·push·delete를 그대로 넘긴다. 그래서 nginx 설정 전체를 바꿔 조회 경로 다섯 개의 GET만 넘기고 나머지는 403이다.
+# 넘길 때는 허용한 경로를 그대로 다시 적어(proxy_pass에 고정 경로) 원 요청 URI의 ../ 등이 Loki로 가지 않게 한다.
+# Alloy는 여전히 loki:3100으로 직접 push한다(이 gateway를 거치지 않음).
+gateway:
+  enabled: true
+  replicas: 1
+  verboseLogging: true
+  resources:
+    requests: {cpu: 10m, memory: 32Mi}
+    limits: {memory: 128Mi}
+  nginxConfig:
+    file: |
+      worker_processes  1;
+      error_log  /dev/stderr warn;
+      pid        /tmp/nginx.pid;
+      events {
+        worker_connections  1024;
+      }
+      http {
+        client_body_temp_path /tmp/client_temp;
+        proxy_temp_path       /tmp/proxy_temp_path;
+        fastcgi_temp_path     /tmp/fastcgi_temp;
+        uwsgi_temp_path       /tmp/uwsgi_temp;
+        scgi_temp_path        /tmp/scgi_temp;
+        server_tokens         off;
+        client_max_body_size  16k;
+        proxy_http_version    1.1;
+        proxy_connect_timeout 10s;
+        proxy_read_timeout    60s;
+        proxy_send_timeout    60s;
+        log_format main '$remote_addr [$time_local] $status "$request_method $uri" $body_bytes_sent';
+        access_log /dev/stderr main;
+        upstream loki_read {
+          server loki.monitoring.svc.cluster.local:3100;
+        }
+        server {
+          listen 8080;
+          location = / {
+            limit_except GET { deny all; }
+            return 200 'OK';
+          }
+          location = /loki/api/v1/query {
+            limit_except GET { deny all; }
+            proxy_pass http://loki_read/loki/api/v1/query$is_args$args;
+          }
+          location = /loki/api/v1/query_range {
+            limit_except GET { deny all; }
+            proxy_pass http://loki_read/loki/api/v1/query_range$is_args$args;
+          }
+          location = /loki/api/v1/labels {
+            limit_except GET { deny all; }
+            proxy_pass http://loki_read/loki/api/v1/labels$is_args$args;
+          }
+          location ~ ^/loki/api/v1/label/([A-Za-z_][A-Za-z0-9_]*)/values$ {
+            limit_except GET { deny all; }
+            proxy_pass http://loki_read/loki/api/v1/label/$1/values$is_args$args;
+          }
+          location = /loki/api/v1/series {
+            limit_except GET { deny all; }
+            proxy_pass http://loki_read/loki/api/v1/series$is_args$args;
+          }
+          location / {
+            return 403;
+          }
+        }
+      }

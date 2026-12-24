@@ -1,0 +1,26 @@
+# ops-agent 6단계-3d: 확장 가능한 gp3 StorageClass(ops-gp3-expand). 지금은 Loki PVC만 쓴다.
+# 기존 Prometheus·Alertmanager·Grafana의 gp2는 그대로 둔다(12-01 결정: ai-ops/kubernetes의 gp3 SC는 건드리지 않음).
+# 설치: kubectl apply -f cluster-addons/storage/application.yaml (Loki보다 먼저. 늦어도 PVC는 SC가 생기면 이어서 만들어진다)
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: ops-storage
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/url-shortener-platform/url-shortener-eks-platform.git
+    targetRevision: main
+    path: cluster-addons/storage/manifests
+  destination:
+    server: https://kubernetes.default.svc
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    retry:
+      limit: 10
+      backoff:
+        duration: 10s
+        factor: 2
+        maxDuration: 3m

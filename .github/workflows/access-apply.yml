@@ -1,0 +1,117 @@
+name: access-apply
+run-name: access-apply ${{ inputs.request_id }} ${{ inputs.digest }}
+
+# 접근 부여 관문(ops-agent 6단계-2c, 결정 11 수정 A). 비공개 ops-exec의 ops-access가 ops-gate App으로 부른다.
+# 환경 access-apply(필수 승인자·main만·관리자 우회 끔)의 화면 승인 뒤에만 OIDC 자격이 나온다.
+# 그 자격(terraform/modules/access의 호출 역할)으로 할 수 있는 일은 부여 함수 호출 하나다.
+# 입력에는 IP가 없다: 요청 번호·확인 코드·별칭·시간·not_after·IP 버전. 함수가 SSM에서 IP·공개키를 읽어 확인 코드와 대조하고,
+# 다르면(승인 뒤 다시 등록 등) 아무것도 만들지 않는다. 승인하기 전에 Slack 카드의 확인 코드와 이 run 이름의 코드가 같은지 본다.
+# 승인이 30분 안에 없으면 ops-access가 이 run을 취소한다. 다시 실행(run_attempt>1)·정지 표시(OPS_EXEC_STOP≠0)면 호출 0회.
+# 함수는 한 번만 부른다(AWS_MAX_ATTEMPTS=1, 읽기 제한 210초 > 함수 시간 제한 180초, 6-2e): 응답을 기다리다 CLI가 다시 부르면
+# 두 번째 호출은 "이미 쓴 요청 번호"로 거절되지만 첫 호출은 이미 부여했을 수 있다(6-2b 검토).
+# 결과 줄에는 함수가 낸 값(outcome·단계·만료·규칙 id·키 지문·DB 계정 이름)만 쓴다. 함수가 IP를 가리지만 여기서도 IPv4 모양을 다시 가린다.
+on:
+  workflow_dispatch:
+    inputs:
+      request_id: {description: "op-xxxxxxxx", required: true, type: string}
+      digest: {description: "확인 코드(12자리)", required: true, type: string}
+      alias: {description: "IP 별칭", required: true, type: string}
+      minutes: {description: "접근 시간(분, 10~240)", required: true, type: string}
+      not_after: {description: "승인 유효 시각(UTC, YYYY-MM-DDTHH:MM:SSZ)", required: true, type: string}
+      ip_version: {description: "등록 값 SSM 버전", required: true, type: string}
+
+permissions: {}
+
+concurrency:
+  group: access-apply-${{ inputs.request_id }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ap-northeast-2
+
+jobs:
+  grant:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: access-apply
+    permissions:
+      id-token: write
+    steps:
+      - name: 입력·다시 실행·정지 표시·기한 확인
+        env:
+          ATTEMPT: ${{ github.run_attempt }}
+          STOP: ${{ vars.OPS_EXEC_STOP }}
+          RID: ${{ inputs.request_id }}
+          DIGEST: ${{ inputs.digest }}
+          ALIAS: ${{ inputs.alias }}
+          MINUTES: ${{ inputs.minutes }}
+          NOT_AFTER: ${{ inputs.not_after }}
+          IP_VERSION: ${{ inputs.ip_version }}
+        run: |
+          stop() { echo "::error::$1"; exit 1; }
+          [ "$ATTEMPT" = "1" ] || stop "다시 실행은 받지 않는다(run_attempt=$ATTEMPT)"
+          [ "${STOP:-}" = "0" ] || stop "정지 표시 OPS_EXEC_STOP=${STOP:-없음}"
+          python3 -I - <<'PY' || exit 1
+          import datetime as dt, os, re, sys
+          def stop(msg):
+              print(f"::error::{msg}")  # 워크플로 명령은 표준 출력으로
+              sys.exit(1)
+          e = os.environ
+          checks = [("request_id", r"op-[0-9a-f]{8}", e["RID"]), ("digest", r"[0-9a-f]{12}", e["DIGEST"]),
+                    ("alias", r"[a-z0-9][a-z0-9-]{0,31}", e["ALIAS"]), ("minutes", r"[1-9][0-9]{1,2}", e["MINUTES"]),
+                    ("not_after", r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", e["NOT_AFTER"]), ("ip_version", r"[1-9][0-9]{0,9}", e["IP_VERSION"])]
+          for name, pat, value in checks:
+              if not re.fullmatch(pat, value):
+                  stop(f"{name} 형식 아님")
+          if not 10 <= int(e["MINUTES"]) <= 240:
+              stop("minutes는 10~240")
+          na = dt.datetime.strptime(e["NOT_AFTER"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+          if dt.datetime.now(dt.timezone.utc) > na:
+              stop("승인 유효 시각(카드 30분)이 지남. 호출 0회")
+          PY
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # 버전 6.3.0
+        with:
+          role-to-assume: ${{ vars.ACCESS_APPLY_ROLE_ARN }}
+          role-session-name: access-apply-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: 부여 함수 호출(한 번)
+        env:
+          AWS_MAX_ATTEMPTS: "1"
+          FUNCTION: ${{ vars.ACCESS_GRANT_FUNCTION || 'urlshortener-access-grant' }}
+          RID: ${{ inputs.request_id }}
+          DIGEST: ${{ inputs.digest }}
+          ALIAS: ${{ inputs.alias }}
+          MINUTES: ${{ inputs.minutes }}
+          NOT_AFTER: ${{ inputs.not_after }}
+          IP_VERSION: ${{ inputs.ip_version }}
+        run: |
+          python3 -I -c 'import json, os; e = os.environ; print(json.dumps({"rid": e["RID"], "code": e["DIGEST"], "alias": e["ALIAS"],
+            "minutes": int(e["MINUTES"]), "not_after": e["NOT_AFTER"], "ip_version": int(e["IP_VERSION"]), "run_id": e["GITHUB_RUN_ID"]}))' \
+            > "$RUNNER_TEMP/in.json"
+          aws lambda invoke --function-name "$FUNCTION" --cli-read-timeout 210 --cli-connect-timeout 10 \
+            --cli-binary-format raw-in-base64-out --payload "fileb://$RUNNER_TEMP/in.json" \
+            "$RUNNER_TEMP/out.json" > "$RUNNER_TEMP/meta.json" 2> "$RUNNER_TEMP/err.txt" \
+            || { sed -E 's/[0-9]{1,3}(\.[0-9]{1,3}){3}(\/[0-9]{1,2})?/<ip>/g' "$RUNNER_TEMP/err.txt" | head -c 400; echo "::error::부여 함수 호출 실패(결과 모름: 다시 실행하지 말고 ops-access 결과 확인을 본다)"; exit 1; }
+          python3 -I - "$RUNNER_TEMP/out.json" "$RUNNER_TEMP/meta.json" <<'PY'
+          import json, os, re, sys
+          def mask(s):
+              return re.sub(r"\d{1,3}(?:\.\d{1,3}){3}(?:/\d{1,2})?", "<ip>", str(s))[:300]
+          def stop(msg):
+              print(f"::error::{msg}")
+              sys.exit(1)
+          meta = json.load(open(sys.argv[2]))
+          if meta.get("FunctionError"):
+              stop(f"부여 함수 오류({mask(meta['FunctionError'])}). 결과 모름: ops-access 결과 확인을 본다")
+          out = json.load(open(sys.argv[1]))
+          keep = ["outcome", "rid", "check", "step", "reason", "expires", "rule_id", "rule_left", "key_fp", "schedule",
+                  "db_user", "db_schedule", "replica_ready", "db_revoke"]
+          line = {k: out[k] for k in keep if k in out}
+          text = mask(json.dumps(line, ensure_ascii=False, separators=(",", ":")))
+          print(text)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write(f"### 접근 부여 결과\n\n`{text}`\n")
+          if out.get("outcome") != "granted":
+              stop(f"부여 안 됨: {mask(out.get('outcome'))} {mask(out.get('check') or out.get('step') or '')}")
+          print(f"::notice::부여됨 {out.get('rid')} 만료 {out.get('expires')} 규칙 {out.get('rule_id')} DB 계정 {out.get('db_user')}")
+          PY
+          rm -f "$RUNNER_TEMP/in.json" "$RUNNER_TEMP/out.json" "$RUNNER_TEMP/meta.json" "$RUNNER_TEMP/err.txt"

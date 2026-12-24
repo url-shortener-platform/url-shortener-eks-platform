@@ -32,6 +32,11 @@ terraform {
       source  = "hashicorp/aws"
       version = "~> 6.0"
     }
+    # 접근 부여 함수 코드를 Lambda zip으로 묶는다(modules/access, ops-agent 6단계-2b).
+    archive = {
+      source  = "hashicorp/archive"
+      version = "~> 2.7"
+    }
     # tls provider 제거 — EKS 모듈이 OIDC 처리, tls 직접 사용 불필요
     # AWS IAM에 OIDC Provider를 등록할 때 OIDC 서버 인증서의 지문(thumbprint) 을 제출해야 함
     # tls provider는 그 지문을 자동으로 가져오는 도구로 사용했음.
