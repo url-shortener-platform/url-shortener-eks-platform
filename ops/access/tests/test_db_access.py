@@ -256,6 +256,32 @@ class CreateTest(unittest.TestCase):
                          ["login", "connection_limit", "valid_until", "attributes", "member_of", "defaults", "holders",
                           "can_create", "member_admin"])
 
+    def test_slow_first_logins_still_finish_before_the_function_is_cut(self):
+        """새 RDS의 첫 IAM 로그인은 쪽마다 5초를 넘긴다(12-25 실측). 양쪽이 제한까지 느리고 복제본에 역할이 안 보여도
+        함수 시간 제한 전에 답해야 한다. 잘리면 만든 계정을 부여 함수가 실패로 보고 거둔다."""
+        tf = (Path(__file__).resolve().parents[3] / "terraform/modules/access/db.tf").read_text(encoding="utf-8")
+        limit = int(re.search(r'create = \{ handler = "db_access.create_handler", timeout = (\d+)', tf).group(1))
+        clock = self.clock
+
+        class SlowDb(FakeDb):
+            def connect(self, side):
+                clock.sleep(d.CONNECT_TIMEOUT)
+                return super().connect(side)
+        db = SlowDb()
+        db.cl.lag = 1000
+        start = clock()
+        out = self.create(db)
+        self.assertEqual((out["outcome"], out["replica_ready"]), ("created", False))
+        self.assertLessEqual(clock() - start, limit - 4)   # 남은 4초는 기본 쪽 문장들과 콜드 스타트 몫
+        self.assertGreaterEqual(d.CONNECT_TIMEOUT, 10)
+
+    def test_replica_wait_is_full_when_connect_is_fast(self):
+        db = FakeDb()
+        db.cl.lag = 1000
+        start = self.clock()
+        self.create(db)
+        self.assertGreaterEqual(self.clock() - start, d.CREATE_REPLICA_WAIT)
+
     def test_replica_slow_or_down_is_reported_not_failed(self):
         db = FakeDb()
         db.cl.lag = 1000

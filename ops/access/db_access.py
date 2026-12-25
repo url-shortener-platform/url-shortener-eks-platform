@@ -48,11 +48,12 @@ SESSION_SETUP = (
     "SET lock_timeout = '5s'",
     "SET idle_in_transaction_session_timeout = '30s'",
 )
-CONNECT_TIMEOUT = 5.0   # 초. 연결·TLS·인증
+CONNECT_TIMEOUT = 10.0  # 초. 연결·TLS·인증. 새 RDS의 첫 IAM 로그인은 쪽마다 한 번 5초를 넘긴다(12-25 실측)
 READ_TIMEOUT = 30.0     # 초. 질의 응답. statement_timeout(20초)보다 길게: 서버가 먼저 끊고 오류로 답하게(검토 2)
 MIN_TTL = dt.timedelta(minutes=2)
 MAX_TTL = dt.timedelta(minutes=ar.MAX_MINUTES) + ar.CLOCK_SLACK
 CREATE_REPLICA_WAIT = 10.0  # 초. 복제본에 역할이 보이기를 기다리는 시간(못 보면 replica_ready=False, 실패는 아님)
+CREATE_REPLICA_BUDGET = 15.0  # 초. 만들기의 복제본 연결 + 기다림 합. 기본 연결(10)과 더해 함수 시간 제한(30초) 안에 끝나게
 REVOKE_REPLICA_WAIT = 20.0  # 초. NOLOGIN·DROP이 복제본에 닿기를 기다리는 시간(못 보면 문제로 남기고 계속)
 POLL = 0.5
 LIST_MAX = 200
@@ -222,9 +223,10 @@ def create(event: Any, db: Any, now: dt.datetime, sleep: Callable[[float], None]
             _log("create", rid, "verify", problems=problems)
             return dict(base, outcome="failed", step="verify", reason="만든 역할 대조 어긋남: " + ",".join(problems))
         ready = False
+        replica_end = clock() + CREATE_REPLICA_BUDGET
         try:
             r = db.connect("replica")
-            ready = _wait(lambda: _role_state(r, user) is not None, CREATE_REPLICA_WAIT, sleep, clock)
+            ready = _wait(lambda: _role_state(r, user) is not None, min(CREATE_REPLICA_WAIT, replica_end - clock()), sleep, clock)
         except Exception as e:  # noqa: BLE001 - 복제본 확인 실패는 부여 실패가 아니다(로그인만 늦어질 수 있음)
             _log("create", rid, "replica", e)
         _log("create", rid, "created", replica_ready=ready)
