@@ -16,6 +16,7 @@ spec:
       helm:
         valueFiles:
           - $values/cluster-addons/loki/values.yaml
+          - $values/ops/surface/prod/owned/loki.json   # 볼륨 크기 하나(loki_volume_gib). 값 PR로만 바꾼다(ops/catalog.yaml)
     - repoURL: https://github.com/url-shortener-platform/url-shortener-eks-platform.git
       targetRevision: main
       ref: values
@@ -27,9 +28,10 @@ spec:
       prune: true
       selfHeal: true
     syncOptions:
-      - CreateNamespace=true
+      - CreateNamespace=true   # Replace·Force는 쓰지 않는다: PVC를 지우고 다시 만들면 로그가 모두 사라진다
     retry:
       limit: 10
+      refresh: true   # 실패를 재시도하는 동안 고친 커밋이 오면 새 커밋으로 바꾼다(12-26 lab: 없으면 옛 커밋을 계속 재시도, 있으면 10초에 회복)
       backoff:
         duration: 10s
         factor: 2

@@ -11,6 +11,7 @@ on:
       - 'cluster-addons/ops-access/**'
       - 'cluster-addons/storage/**'
       - 'cluster-addons/loki/**'
+      - 'ops/surface/prod/owned/loki.json'
       - 'cluster-addons/alloy/**'
       - 'cluster-addons/ops-rules/**'
       - 'cluster-addons/ops-probe/**'
@@ -29,6 +30,7 @@ on:
       - 'cluster-addons/ops-access/**'
       - 'cluster-addons/storage/**'
       - 'cluster-addons/loki/**'
+      - 'ops/surface/prod/owned/loki.json'
       - 'cluster-addons/alloy/**'
       - 'cluster-addons/ops-rules/**'
       - 'cluster-addons/ops-probe/**'
@@ -66,10 +68,16 @@ jobs:
           curl -fsSL -o "$RUNNER_TEMP/bb/b.tar.gz" https://github.com/prometheus/blackbox_exporter/releases/download/v0.30.0/blackbox_exporter-0.30.0.linux-amd64.tar.gz
           echo "91a606bba48670aa51ec451180758c9ceaf64beacfc4fc7b717b74a25338845c  $RUNNER_TEMP/bb/b.tar.gz" | sha256sum --check --status
           tar -xzf "$RUNNER_TEMP/bb/b.tar.gz" -C "$RUNNER_TEMP/bb" --strip-components=1 blackbox_exporter-0.30.0.linux-amd64/blackbox_exporter
+      - name: 고정 Loki 차트(application.yaml과 같은 7.7.0) 준비
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/loki.tgz" https://github.com/grafana/helm-charts/releases/download/helm-loki-7.7.0/loki-7.7.0.tgz
+          echo "174c803546f65879a5b4dac60d2780621fd69bc790c1e66de936046e43ccbc43  $RUNNER_TEMP/loki.tgz" | sha256sum --check --status
       - name: RBAC·SC·Loki·Alloy·합성 요청 정적 검사, I7·I8·api 전체 다운 promtool 시험, terraform 접근 경계(텍스트)
         env:
           OPS_PROMTOOL: ${{ runner.temp }}/prom/promtool
           OPS_BLACKBOX: ${{ runner.temp }}/bb/blackbox_exporter
+          OPS_LOKI_CHART: ${{ runner.temp }}/loki.tgz
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --quiet --require-hashes --only-binary=:all: -r ops/checks/requirements.lock
