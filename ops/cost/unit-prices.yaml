@@ -1,5 +1,7 @@
-# Infracost가 계산하지 못하는 값(PVC 크기, Karpenter 노드 상한)의 월 단가표(설계 G8).
-# 해당 값 파일(ops/surface/prod/owned/의 Loki PVC 등)을 카탈로그에 넣는 단계에서, AWS 가격표 출처와 확인 날짜를 함께 채운다.
-# 단가를 추측해 넣지 않는다.
+# Infracost가 계산하지 못하는 값(PVC 크기, Karpenter 노드 상한)의 월 단가표(설계 G8). 카탈로그 키의 price가 이 이름을 가리킨다.
+# 단가를 추측해 넣지 않는다. 값마다 출처와 확인 날짜를 적는다.
 version: 1
-prices: {}
+prices:
+  # 서울(ap-northeast-2) gp3 저장공간 1GB-월, USD. IOPS·처리량은 기본값(3,000·125MiB/s)이라 추가 요금이 없다.
+  # 출처: AWS 공개 가격 파일 AmazonEC2/current/ap-northeast-2/index.csv(2026-12-24 발행)의 APN2-EBS:VolumeUsage.gp3. 2026-12-26 확인.
+  ebs_gp3_gib_month: 0.0912

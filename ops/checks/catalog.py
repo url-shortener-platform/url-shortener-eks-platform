@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 ROOT = Path(__file__).resolve().parents[2]
 CATALOG = ROOT / "ops" / "catalog.yaml"
@@ -279,6 +279,40 @@ def grow_only(cat: Dict[str, Any], surface: str, base: Optional[Dict], head: Dic
         if spec.get("grow_only") and k in base and k in head and _type_ok(head[k], "number") and \
                 _type_ok(base[k], "number") and head[k] < base[k]:
             out.append(finding("V4", k, f"줄이기 금지(지금 {base[k]} → {head[k]})", {"minimum": base[k]}))
+    return out
+
+
+def _grown(base: Any, head: Any, key: str) -> bool:
+    return isinstance(base, dict) and isinstance(head, dict) and _type_ok(base.get(key), "number") and \
+        _type_ok(head.get(key), "number") and head[key] > base[key]
+
+
+def max_step(cat: Dict[str, Any], surface: str, base: Optional[Dict], head: Dict) -> List[Finding]:
+    """한 PR에서 늘릴 수 있는 양(카탈로그 max_step)."""
+    return [finding("V4", k, f"한 번에 {spec['max_step']}까지만 늘림(지금 {base[k]} → {head[k]})", {"maximum": base[k] + spec["max_step"]})
+            for k, spec in cat["surfaces"][surface]["keys"].items()
+            if spec.get("max_step") and _grown(base, head, k) and head[k] - base[k] > spec["max_step"]]
+
+
+def interval(cat: Dict[str, Any], surface: str, base: Optional[Dict], head: Dict,
+             read_before: Optional[Callable[[str, int], Optional[str]]]) -> List[Finding]:
+    """min_interval_hours 안에 이미 늘린 값을 또 늘리면 거절(V7). read_before(파일, 시간)은 그 시간 전 base 브랜치의 내용(없었으면 None).
+    읽지 못하면 통과가 아니라 거절이다."""
+    out = []
+    for k, spec in cat["surfaces"][surface]["keys"].items():
+        hours = spec.get("min_interval_hours")
+        if not hours or not _grown(base, head, k):
+            continue
+        try:
+            text = read_before(surface, hours)
+            old = None if text is None else json.loads(text)[k]
+            if text is not None and not _type_ok(old, "number"):
+                raise ValueError("숫자가 아님")
+        except Exception as e:   # 네트워크·형식 어느 쪽이든 확인하지 못한 것
+            out.append(finding("V7", k, f"{hours}시간 전 값을 확인하지 못함({type(e).__name__}). 검사를 다시 돌린다", None))
+            continue
+        if old is not None and old < base[k]:
+            out.append(finding("V7", k, f"{hours}시간 안에 이미 늘림({old} → {base[k]}). {hours}시간이 지난 뒤 검사를 다시 돌린다", {"maximum": base[k]}))
     return out
 
 

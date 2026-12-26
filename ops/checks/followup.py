@@ -3,7 +3,7 @@
 
 이번 main push에 새로 들어온 후속 요청서(ops/requests/op-<8자리>.json)를 찾고, 요청서의 앞 작업(after)이 가리키는 값 파일을
 같은 커밋에서 바꿨으면 그 커밋의 apply 워크플로 run이 끝나기를 60초마다 본다(최대 330번 = 5시간 30분, job 한도 6시간 안).
-끝나면 phase=ready, 못 보면 phase=waiting으로 출력한다. 알림은 다음 job이 ops-gate App으로 ops-exec follow-notify에 보낸다.
+apply가 없는 앞 작업(loki-volume)은 기다리지 않고 바로 ready다. 끝나면 phase=ready, 못 보면 phase=waiting으로 출력한다. 알림은 다음 job이 ops-gate App으로 ops-exec follow-notify에 보낸다.
 여기서는 실행 여부를 판단하지 않는다: ops-exec가 요청서 확인 코드·main·기한·DNS 반영 기록을 플랫폼 API로 다시 본다.
 읽기만 한다(GITHUB_TOKEN actions·contents 읽기).
 """
@@ -23,7 +23,8 @@ import catalog as c  # noqa: E402
 
 REQUEST_RE = re.compile(r"^ops/requests/(op-[0-9a-f]{8})\.json$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-APPLY_WORKFLOWS = {"dns-apply": ".github/workflows/apply.yml"}
+# None: 기다릴 apply 워크플로가 없음(loki-volume은 Argo CD가 반영하고, 정말 커졌는지는 ops-exec disk-grow가 최대 15분 본다)
+APPLY_WORKFLOWS = {"dns-apply": ".github/workflows/apply.yml", "loki-volume": None}
 POLL_S, POLL_MAX = 60, 330
 
 Get = Callable[[str], Any]
@@ -70,6 +71,9 @@ def decide(get: Get, repo: str, sha: str, before: str, cat: Dict[str, Any], read
     surface = after[spec["after"]]
     changed = {f.get("filename") for f in compare.get("files") or []}
     workflow = APPLY_WORKFLOWS.get(spec["after"])
+    if surface in changed and spec["after"] in APPLY_WORKFLOWS and workflow is None:
+        print(f"{rid}: {surface}는 기다릴 apply가 없음 → 바로 ready")
+        return {"request_id": rid, "apply_run": "0", "phase": "ready"}
     if surface not in changed or not workflow:
         print(f"{rid}: 같은 커밋에서 {surface}가 바뀌지 않음 → 대기 넘김(ops-exec가 기한 뒤 만료 알림)")
         return {"request_id": rid, "apply_run": "0", "phase": "waiting"}
