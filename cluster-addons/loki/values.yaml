@@ -1,5 +1,5 @@
 # EKS Loki 값(ops-agent 6단계-3d). lab(ops-agent target/loki-values.yaml, 차트 7.7.0)을 기준으로 하고 다음만 다르다.
-# - 저장: PVC 10Gi, ops-gp3-expand(확장 가능 gp3·암호화). I7(OpsVolumeUsageHigh 85%·5분)이 이 PVC를 본다.
+# - 저장: PVC는 아래 extraObjects로 만들고 크기는 ops/surface/prod/owned/loki.json이 정한다. ops-gp3-expand(확장 가능 gp3·암호화). I7(OpsVolumeUsageHigh 85%·5분)이 이 PVC를 본다.
 # - 보관 7일: retention_period만으로는 지우지 않으므로 compactor 보관을 켠다(파일시스템 삭제 요청 저장소).
 # - 사용 통계 전송 끔(운영 클러스터에서 밖으로 나가는 통신을 줄인다).
 # - 자원: 요청을 조금 올리고 메모리 상한을 둔다(노드를 같이 쓰는 앱 보호).
@@ -29,6 +29,8 @@ singleBinary:
   replicas: 1
   persistence:
     enabled: true
+    # 처음 값으로 고정한다. 바꾸면 StatefulSet의 volumeClaimTemplates가 달라져 API가 거절하고, 앱 전체 동기화가 막힌다.
+    # 볼륨을 늘릴 때는 ops/surface/prod/owned/loki.json만 바꾼다.
     size: 10Gi
     storageClass: ops-gp3-expand
     enableStatefulSetAutoDeletePVC: true
@@ -37,6 +39,26 @@ singleBinary:
   resources:
     requests: {cpu: 100m, memory: 256Mi}
     limits: {memory: 1Gi}
+# StatefulSet이 쓸 PVC를 먼저 만들어 둔다(I7·C3, 6단계-3h). 이름은 StatefulSet이 찾는 storage-loki-0이고, 크기만 값 파일에서 온다.
+# 값 PR이 병합되면 Argo CD가 요청 크기를 바꾸고 EBS CSI가 볼륨·파일시스템을 늘린다(12-26 lab: 파드 재시작 없음).
+# Loki를 2대로 늘리면 PVC도 하나씩 더 적어야 한다. Prune=false: 이 파일에서 빠져도 Argo CD가 PVC를 지우지 않는다.
+extraObjects:
+  - apiVersion: v1
+    kind: PersistentVolumeClaim
+    metadata:
+      name: storage-loki-0
+      namespace: '{{ .Release.Namespace }}'
+      labels:
+        app.kubernetes.io/part-of: ops-agent
+      annotations:
+        argocd.argoproj.io/sync-options: Prune=false
+    spec:
+      accessModes: [ReadWriteOnce]
+      storageClassName: '{{ .Values.singleBinary.persistence.storageClass }}'
+      resources:
+        requests:
+          # 한 줄을 짧게 둔다: 차트가 toYaml 뒤 tpl로 읽어, 80자 근처에서 줄이 접히면 템플릿이 깨진다
+          storage: '{{ required "loki_volume_gib" .Values.loki_volume_gib | int }}Gi'
 backend: {replicas: 0}
 read: {replicas: 0}
 write: {replicas: 0}

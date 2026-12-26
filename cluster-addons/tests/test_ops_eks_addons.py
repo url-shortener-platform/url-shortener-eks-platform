@@ -22,6 +22,7 @@ TF = REPO / "terraform"
 PLATFORM_GIT = "https://github.com/url-shortener-platform/url-shortener-eks-platform.git"
 
 READ_GROUP = "ops-agent-read"
+LOKI_SIZE = "ops/surface/prod/owned/loki.json"
 ACT_GROUP = "ops-exec-act"
 CLUSTER_ID = "urlshortener"
 
@@ -196,6 +197,11 @@ class OpsAccessRbacTest(unittest.TestCase):
         self.assertTrue(a(READ_GROUP, "get", "applications", "argocd", "url-shortener", "argoproj.io"))
         self.assertFalse(a(READ_GROUP, "get", "applications", "argocd", "kube-prometheus-stack", "argoproj.io"))
         self.assertFalse(a(READ_GROUP, "patch", "applications", "argocd", "url-shortener", "argoproj.io"))
+        # 볼륨은 Argo CD만 키운다(I7·C3). 두 그룹 모두 PVC를 바꾸지 못하고, 읽기 그룹은 읽기만
+        self.assertTrue(a(READ_GROUP, "get", "persistentvolumeclaims", mon, "storage-loki-0"))
+        for g in (READ_GROUP, ACT_GROUP):
+            for verb in ("patch", "update", "delete", "create"):
+                self.assertFalse(a(g, verb, "persistentvolumeclaims", mon, "storage-loki-0"), (g, verb))
         # 조치 그룹: url-shortener-api get·patch 하나
         self.assertTrue(a(ACT_GROUP, "patch", "deployments", "url-shortener", "url-shortener-api", "apps"))
         self.assertTrue(a(ACT_GROUP, "get", "deployments", "url-shortener", "url-shortener-api", "apps"))
@@ -274,19 +280,19 @@ class StorageLokiAlloyTest(unittest.TestCase):
         app = load(ADDONS / "storage/application.yaml")
         self.assertEqual(app["spec"]["source"]["path"], "cluster-addons/storage/manifests")
 
-    def chart_app(self, folder, chart, version):
+    def chart_app(self, folder, chart, version, extra_values=()):
         app = load(ADDONS / folder / "application.yaml")
         self.assertEqual(app["metadata"], {"name": folder, "namespace": "argocd"}, "앱 이름 = 릴리스 이름")
         chart_src, values_src = app["spec"]["sources"]
         self.assertEqual((chart_src["repoURL"], chart_src["chart"], chart_src["targetRevision"]),
                          ("https://grafana.github.io/helm-charts", chart, version), "lab과 같은 차트 버전")
-        self.assertEqual(chart_src["helm"]["valueFiles"], [f"$values/cluster-addons/{folder}/values.yaml"])
+        self.assertEqual(chart_src["helm"]["valueFiles"], [f"$values/cluster-addons/{folder}/values.yaml", *extra_values])
         self.assertEqual(values_src, {"repoURL": PLATFORM_GIT, "targetRevision": "main", "ref": "values"})
         self.assertEqual(app["spec"]["destination"]["namespace"], "monitoring")
         return load(ADDONS / folder / "values.yaml")
 
     def test_loki_values(self):
-        v = self.chart_app("loki", "loki", "7.7.0")
+        v = self.chart_app("loki", "loki", "7.7.0", [f"$values/{LOKI_SIZE}"])
         self.assertEqual(v["deploymentMode"], "SingleBinary")
         p = v["singleBinary"]["persistence"]
         self.assertEqual((p["size"], p["storageClass"], p["whenDeleted"]), ("10Gi", "ops-gp3-expand", "Delete"))
@@ -299,8 +305,49 @@ class StorageLokiAlloyTest(unittest.TestCase):
         self.assertNotIn("basicAuth", g)
         self.assertIs(v["loki"]["analytics"]["reporting_enabled"], False)
 
+    def test_loki_app_cannot_recreate_the_volume(self):
+        """Replace·Force는 PVC를 지우고 다시 만들 수 있다 → 로그가 모두 사라진다. 앱에도 PVC에도 없어야 한다."""
+        app = load(ADDONS / "loki/application.yaml")["spec"]
+        self.assertEqual(app["syncPolicy"]["syncOptions"], ["CreateNamespace=true"])
+        self.assertIs(app["syncPolicy"]["retry"]["refresh"], True, "없으면 막힌 뒤 고친 커밋을 병합해도 옛 커밋을 재시도한다")
+        self.assertNotIn("ignoreDifferences", app)
+        size = json.loads((REPO / LOKI_SIZE).read_text())
+        self.assertEqual((list(size), type(size["loki_volume_gib"])), (["loki_volume_gib"], int), "범위는 ops/checks가 본다")
+        pvc, = load(ADDONS / "loki/values.yaml")["extraObjects"]
+        self.assertEqual(pvc["metadata"]["annotations"], {"argocd.argoproj.io/sync-options": "Prune=false"})
+
+    @unittest.skipUnless(os.environ.get("OPS_LOKI_CHART"), "OPS_LOKI_CHART(고정 차트 경로)가 없어 건너뜀 — 검증 완료 아님")
+    def test_size_value_changes_one_line_of_the_render(self):
+        def render(*args):
+            return subprocess.run(["helm", "template", "loki", os.environ["OPS_LOKI_CHART"], "-n", "monitoring",
+                                   "-f", str(ADDONS / "loki/values.yaml"), *args], capture_output=True, text=True)
+        with tempfile.TemporaryDirectory() as d:
+            out = {}
+            for gib in (10, 20, 50):
+                f = Path(d) / f"{gib}.json"
+                f.write_text(json.dumps({"loki_volume_gib": gib}))
+                p = render("-f", str(f))
+                self.assertEqual(p.returncode, 0, p.stderr)
+                out[gib] = p.stdout
+        a, b = out[10].splitlines(), out[20].splitlines()
+        self.assertEqual(len(a), len(b))
+        self.assertEqual([(x.strip(), y.strip()) for x, y in zip(a, b) if x != y], [("storage: '10Gi'", "storage: '20Gi'")])
+        docs = [x for x in yaml.safe_load_all(out[50]) if x]
+        pvc, = [x for x in docs if x["kind"] == "PersistentVolumeClaim"]
+        sts, = [x for x in docs if x["kind"] == "StatefulSet"]
+        tmpl, = sts["spec"]["volumeClaimTemplates"]
+        self.assertEqual(pvc["metadata"]["name"], f"{tmpl['metadata']['name']}-{sts['metadata']['name']}-0", "StatefulSet이 찾는 이름")
+        self.assertEqual((pvc["metadata"]["namespace"], sts["metadata"]["namespace"]), ("monitoring", "monitoring"))
+        self.assertEqual(sts["spec"]["replicas"], 1, "PVC를 하나만 적었다")
+        self.assertEqual(pvc["spec"].pop("resources"), {"requests": {"storage": "50Gi"}})
+        self.assertEqual(tmpl["spec"].pop("resources"), {"requests": {"storage": "10Gi"}}, "템플릿은 처음 값 그대로")
+        self.assertEqual(pvc["spec"], tmpl["spec"], "크기 말고는 StatefulSet이 만들 PVC와 같다")
+        missing = render()
+        self.assertNotEqual(missing.returncode, 0, "값 파일이 없으면 렌더가 멈춘다(0Gi PVC를 만들지 않음)")
+        self.assertIn("loki_volume_gib", missing.stderr)
+
     def test_loki_gateway_allows_only_query_gets(self):
-        conf = self.chart_app("loki", "loki", "7.7.0")["gateway"]["nginxConfig"]["file"]
+        conf = load(ADDONS / "loki/values.yaml")["gateway"]["nginxConfig"]["file"]
         self.assertNotIn("{{", conf, "차트 기본 nginx 파일(include)을 쓰지 않는다")
         self.assertEqual(re.findall(r"listen\s+([^;]+);", conf), ["8080"])
         self.assertEqual(re.findall(r"^\s*server\s+([^;{]+);", conf, re.M), ["loki.monitoring.svc.cluster.local:3100"])

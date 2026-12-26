@@ -16,7 +16,7 @@ spec:
       interval: 30s
       rules:
         # I7: Loki PVC 사용률 85%·5분(신설). Prometheus PVC는 평소 80%라 대상에서 뺀다(29-incident I7 카드).
-        # 증설 사슬(C3: PVC 직접 늘리기 → EBS·PVC·df 확인)은 별도 단계다(결정 ㉦). 그동안은 원인 분석·보고만 한다.
+        # 늘리기(C3): ops/surface/prod/owned/loki.json 값 PR → 승인·병합 → Argo CD가 PVC 확대 → ops-exec disk-grow가 확인.
         - alert: OpsVolumeUsageHigh
           expr: |
             max by (namespace, persistentvolumeclaim) (
