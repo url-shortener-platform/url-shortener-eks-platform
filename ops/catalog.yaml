@@ -102,7 +102,27 @@ surfaces:
         description: APIRequestLatencyHigh 지속 시간
         type: string
         enum: [1m, 2m, 3m, 5m, 10m]
-  # owned/(승인 필요)의 값 파일은 배포와 연결하는 단계에서 추가한다(2단계-3 결정 2).
+  # EKS Loki 볼륨 크기(I7·C3, 6단계-3h). 병합하면 Argo CD가 PVC storage-loki-0의 요청 크기만 바꾼다(cluster-addons/loki/values.yaml).
+  # 줄일 수 없는 값이라 소유자 승인이 필요하고(CODEOWNERS 기본 줄), 되돌리기 PR을 열지 않는다.
+  # max_step: 한 PR에서 늘릴 수 있는 양(V4). min_interval_hours: 이 시간 안에 이미 늘렸으면 거절(V7). 하루에 또 차면 용량이 아니라 로그 폭증을 봐야 한다.
+  # price: ops/cost/unit-prices.yaml의 단가 이름. 최대로 늘려도 cost.approve_over_usd 아래라 비용 job은 돌리지 않고 요약에만 적는다.
+  # 범위는 ops-exec scripts/opsrun.py의 LOKI_MIN_GIB·LOKI_MAX_GIB와 같아야 한다.
+  ops/surface/prod/owned/loki.json:
+    format: json
+    approval: owner
+    apply: argocd
+    keys:
+      loki_volume_gib:
+        action: loki_volume_grow
+        description: EKS Loki 볼륨 크기(GiB). 늘리기만, 한 번에 10 이하, 24시간에 한 번
+        type: integer
+        minimum: 10
+        maximum: 50
+        max_step: 10
+        min_interval_hours: 24
+        grow_only: true
+        reversible: false
+        price: ebs_gp3_gib_month
   # DNS 레코드(설계 결정 2·T3). ops.bidservice.store 하위 존 안의 레코드만 다룬다(상위 존·NS·SOA는 사람만).
   # 승인 불필요 파일이라 검사를 통과하면 자동 병합된다. apply(apply.yml + dns-apply 화면 승인 클릭)는 4단계에서 연결하고,
   # 그 전까지는 값만 바뀌고 실제 반영은 없다(apply: none). 규칙은 terraform/modules/dns_values의 변수 검증과 같아야 한다.
@@ -168,10 +188,14 @@ cost:
 
 # 인프라 뒤 서버 작업(C1·C2, ops-agent 6단계-1). AI App PR이 값 파일과 함께 ops/requests/<요청 번호>.json을 넣으면,
 # 병합 뒤 그 값의 apply가 실제로 반영됐을 때 ops-exec가 정해진 실행(ops-run)을 한 번 부른다(.github/workflows/followup.yml).
+# loki-volume은 terraform apply가 없다(Argo CD가 반영). 병합되면 바로 알리고, 정말 커졌는지는 disk-grow가 읽기만 해서 확인한다.
 # 여기서는 요청서 형식만 본다(V6). 실행해도 되는지(확인 코드·main·기한·반영 기록)는 ops-exec ops-run이 다시 판정한다.
-# after: 앞 작업 이름 → 같은 PR에서 바뀌어야 하는 값 파일. playbooks: 후속으로 부를 수 있는 것(ops-exec 카탈로그 followup과 같게).
+# after: 앞 작업 이름 → 같은 PR에서 바뀌어야 하는 값 파일. playbooks: 앞 작업마다 후속으로 부를 수 있는 것(ops-exec 카탈로그 followup과 같게).
 followups:
   after:
     dns-apply: terraform/dns/surface.auto.tfvars.json
-  playbooks: [noop]
+    loki-volume: ops/surface/prod/owned/loki.json
+  playbooks:
+    dns-apply: [noop]
+    loki-volume: [disk-grow]
   max_hours: 24

@@ -38,8 +38,9 @@ class RequestFileTest(unittest.TestCase):
         return {(f["rule"], f["field"]) for f in evaluate(**kw)["findings"]}
 
     def test_catalog_lists_followups(self):
-        self.assertEqual(CAT["followups"]["after"], {"dns-apply": DNS})
-        self.assertEqual(CAT["followups"]["playbooks"], ["noop"])
+        self.assertEqual(CAT["followups"]["after"], {"dns-apply": DNS, "loki-volume": "ops/surface/prod/owned/loki.json"})
+        self.assertEqual(CAT["followups"]["playbooks"], {"dns-apply": ["noop"], "loki-volume": ["disk-grow"]})
+        self.assertEqual(set(fu.APPLY_WORKFLOWS), set(CAT["followups"]["after"]), "앞 작업마다 무엇을 기다릴지 정해 둔다")
 
     def test_good_request_passes(self):
         res = evaluate()
@@ -49,6 +50,7 @@ class RequestFileTest(unittest.TestCase):
     def test_bad_requests_fail(self):
         bad = {
             "playbook": dict(SPEC, playbook="rolling-restart"),     # 후속 허용 목록 밖
+            "playbook ": dict(SPEC, playbook="disk-grow"),          # 다른 앞 작업의 후속
             "request_id": dict(SPEC, request_id="op-ffffffff"),     # 파일 이름과 다름
             "after": dict(SPEC, after="rds-apply"),                 # 모르는 앞 작업
             "until_hours": dict(SPEC, until_hours=200),             # 기한 너무 김
@@ -58,7 +60,7 @@ class RequestFileTest(unittest.TestCase):
         }
         for field, spec in bad.items():
             with self.subTest(field=field):
-                self.assertIn(("V6", f"{REQ}:{field}"), self.rules(spec=spec))
+                self.assertIn(("V6", f"{REQ}:{field.strip()}"), self.rules(spec=spec))
         self.assertIn("V2", {f["rule"] for f in evaluate(spec="{not json")["findings"]})
 
     def test_needs_dns_change_in_same_pr(self):

@@ -2,7 +2,8 @@
 """ops-check 비용 검사(설계 G8): base와 PR 값의 월 비용을 비교해 통과·승인 필요·거절을 정한다.
 
 입력은 Infracost가 만든 JSON 두 개(base, head)다. Infracost는 HCL만 읽으므로 인프라가 꺼져 있어도 된다.
-PVC·Karpenter처럼 Infracost가 모르는 값은 ops/cost/unit-prices.yaml의 단가표로 더한다(해당 값 파일이 생길 때 채움).
+PVC·Karpenter처럼 Infracost가 모르는 값은 ops/cost/unit-prices.yaml의 단가표를 쓴다. 지금 단가표 값은 Loki 볼륨 하나이고,
+최대로 늘려도(+40GiB) approve_over 아래라 이 job을 돌리지 않고 값 검사 요약에만 적는다(test_loki_volume.py가 확인).
 등급: 증가 ≤ approve_over 통과, approve_over 초과 승인 필요(ops-check는 통과, 자동 병합 불가 표시), reject_over 초과 거절.
 30일 누적 상한은 요청 상태 Issue가 생기는 5단계에서 더한다.
 """

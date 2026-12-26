@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import datetime as dt
 import json
 import os
 import urllib.error
@@ -47,6 +48,22 @@ def contains(repo: str, branch: str, sha: str) -> bool:
     except urllib.error.HTTPError:
         return False
     return isinstance(d, dict) and d.get("status") in ("ahead", "identical")
+
+
+def tip_before(repo: str, branch: str, hours: float, base_sha: str, now: Optional[dt.datetime] = None) -> str:
+    """hours시간 전 branch의 끝 커밋. GitHub가 서버에서 적는 브랜치 활동 기록(push·병합 시각)으로 찾는다.
+    커밋 날짜는 쓰지 않는다: 며칠 전에 만든 커밋을 오늘 병합하면 옛날 일로 보인다. 확실하지 않으면 예외."""
+    cut = (now or dt.datetime.now(dt.timezone.utc)) - dt.timedelta(hours=hours)
+    acts = get(f"/repos/{repo}/activity?ref={urllib.parse.quote('refs/heads/' + branch, safe='')}&direction=desc&per_page=100")
+    if not any(a["after"] == base_sha for a in acts):   # 방금 병합한 것이 아직 기록에 없으면 "그동안 변화 없음"으로 잘못 읽는다
+        raise ValueError("활동 기록에 base 커밋이 없음")
+    recent = [a for a in acts if dt.datetime.fromisoformat(a["timestamp"].replace("Z", "+00:00")) >= cut]
+    if not recent:
+        return base_sha
+    sha = recent[-1]["before"]
+    if len(recent) == len(acts) or set(sha) == {"0"}:
+        raise ValueError(f"활동 기록이 {hours}시간 전까지 닿지 않음")
+    return sha
 
 
 def file_at(repo: str, path: str, ref: str, limit: int = 200_000) -> Optional[str]:
