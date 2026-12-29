@@ -665,5 +665,25 @@ class TerraformAccessBoundaryTest(unittest.TestCase):
         self.assertEqual(sorted(int(x) for x in re.findall(r"from_port\s*=\s*(\d+)", block)), [8000, 8080, 9090, 9093])
 
 
+class RdsApplyImmediatelyTest(unittest.TestCase):
+    """RDS 변경을 바로 적용하는 스위치(T1, 6단계-3h 결정 6). 평소에는 꺼져 있고 사용자 터미널의 환경 변수로만 켠다."""
+
+    def test_default_false_and_wired_to_both_databases(self):
+        var = re.search(r'variable "rds_apply_immediately" \{(.*?)\n\}', tf_text()["variables.tf"], re.S).group(1)
+        self.assertRegex(var, r"type\s*=\s*bool")
+        self.assertRegex(var, r"default\s*=\s*false")
+        self.assertRegex(var, r"nullable\s*=\s*false", "null이 들어와 뜻이 흐려지지 않게 한다")
+        blocks = dict(re.findall(r'^module "(rds|rds_replica)" \{(.*?)^\}', tf_text()["rds.tf"], re.S | re.M))
+        self.assertEqual(sorted(blocks), ["rds", "rds_replica"])
+        for name, body in blocks.items():
+            self.assertEqual(re.findall(r"^\s*apply_immediately\s*=\s*(.+)$", body, re.M), ["var.rds_apply_immediately"], name)
+
+    def test_not_turned_on_in_files(self):
+        """저장소 값 파일로는 켤 수 없다(켜 둔 채 남지 않게). AI 값 PR의 카탈로그에도 없다."""
+        for p in [*TF.glob("*.tfvars*"), TF / "surface.auto.tfvars.json", REPO / "ops/catalog.yaml"]:
+            if p.name != "terraform.tfvars":   # 사용자 로컬 파일(gitignore)은 읽지 않는다
+                self.assertNotIn("rds_apply_immediately", p.read_text(), p.name)
+
+
 if __name__ == "__main__":
     unittest.main()

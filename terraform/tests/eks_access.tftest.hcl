@@ -128,6 +128,7 @@ variables {
   environment                     = "practice"
   rds_instance_class              = "db.t4g.micro"
   rds_allocated_storage           = 20
+  rds_apply_immediately           = false
   rds_restore_snapshot_identifier = null
   db_password                     = "not-a-real-password-test-only"
   db_password_rotation_version    = 1

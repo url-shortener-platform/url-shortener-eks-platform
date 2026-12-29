@@ -137,6 +137,8 @@ module "rds" {
 
   # 유지보수 윈도우: AWS가 RDS에 패치, 업그레이드, 설정 변경 등을 적용하는 시간대 설정
   maintenance_window = "sun:18:00-sun:19:00"
+  # 기본 false면 저장공간 변경 등을 위 시간까지 미룬다. T1을 하는 세션에서만 켠다(variables.tf).
+  apply_immediately = var.rds_apply_immediately
 
   # Enhanced Monitoring: RDS 인스턴스가 올라가 있는 EC2 호스트의 메트릭 수집 / 대상: OS
   monitoring_interval = 60                                       # 메트릭 수집 간격 설정
@@ -197,6 +199,9 @@ module "rds_replica" {
 
   # PostgreSQL은 별도 Option Group이 필요하지 않으므로 생성하지 않는다.
   create_db_option_group = false
+
+  # Primary와 같은 때 적용한다(인스턴스 종류는 두 DB에 함께 들어간다).
+  apply_immediately = var.rds_apply_immediately
 
   # 백업
   backup_retention_period = 0 # 비활성화

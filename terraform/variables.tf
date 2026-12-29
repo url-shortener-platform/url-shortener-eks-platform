@@ -144,6 +144,17 @@ variable "rds_allocated_storage" {
   type        = number
 }
 
+# RDS 변경을 바로 적용할지(ops-agent T1). 평소에는 false: 다음 유지 관리 시간에 적용한다.
+# AWS 세션에서 T1을 할 때만, DB를 만드는 첫 apply부터 TF_VAR_rds_apply_immediately=true로 켠다. 파일에 적어 두지 않는다.
+# DB를 만든 뒤에 켜면 바꿀 것이 없는 Replica에도 이 값만 바뀐 수정 요청이 나간다.
+# 켜면 미뤄 둔 다른 RDS 변경도 함께 바로 적용된다. 재시작이 필요한 변경(인스턴스 종류 등)이면 연결이 끊긴다.
+variable "rds_apply_immediately" {
+  description = "RDS Primary·Replica 변경을 유지 관리 시간까지 미루지 않고 바로 적용할지"
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
 # 접근 bastion(ops-agent 6단계-2b). 기본 꺼짐. 켤 때만 시간당 비용(인스턴스·공인 IPv4)이 붙는다.
 variable "access_bastion_enabled" {
   description = "접근 bastion을 켤지(modules/access). 켜고 끄기는 사용자 터미널 apply"
