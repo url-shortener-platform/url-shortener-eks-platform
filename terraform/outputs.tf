@@ -138,3 +138,13 @@ output "ops_eks_role_arns" {
   description = "EKS 접근 역할 ARN(이름 → ARN). 클러스터 권한은 접근 항목의 kubernetes_groups → RBAC만, IAM 권한은 조치·검증 역할의 이 클러스터 DescribeCluster 하나뿐"
   value       = { for name, role in aws_iam_role.eks_ops : name => role.arn }
 }
+
+output "cache_primary_endpoint" {
+  description = "관리형 캐시 접속 주소(꺼져 있으면 null)"
+  value       = one(module.cache[*].primary_endpoint)
+}
+
+output "cache_connect_resource_arns" {
+  description = "앱 역할에 elasticache:Connect를 줄 ARN(꺼져 있으면 null)"
+  value       = one(module.cache[*].connect_resource_arns)
+}

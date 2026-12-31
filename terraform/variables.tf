@@ -161,3 +161,11 @@ variable "access_bastion_enabled" {
   type        = bool
   default     = false
 }
+
+# 관리형 캐시(ops-agent T4). 기본 꺼짐. 켜면 노드 2대 요금이 월 약 $28 붙는다(서울, cache.t4g.micro).
+variable "cache_enabled" {
+  description = "ElastiCache를 만들지(modules/cache). 켜고 끄기는 사용자 터미널 apply"
+  type        = bool
+  default     = false
+  nullable    = false
+}

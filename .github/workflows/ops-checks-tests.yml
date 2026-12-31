@@ -9,6 +9,7 @@ on:
       - 'terraform/modules/surface/**'
       - 'terraform/modules/dns_values/**'
       - 'terraform/modules/access/**'
+      - 'terraform/modules/cache/**'
       - 'terraform/surface.auto.tfvars.json'
       - 'terraform/dns/**'
       - '.github/workflows/ops-*.yml'
@@ -20,6 +21,7 @@ on:
       - 'terraform/modules/surface/**'
       - 'terraform/modules/dns_values/**'
       - 'terraform/modules/access/**'
+      - 'terraform/modules/cache/**'
       - 'terraform/dns/**'
 
 permissions:
@@ -58,6 +60,11 @@ jobs:
           terraform test
       - name: 접근 모듈 가짜 provider 시험(정책 문서·bastion 잠금·기본 꺼짐, AWS 접속 없음)
         working-directory: terraform/modules/access
+        run: |
+          terraform init -backend=false -input=false
+          terraform test
+      - name: 캐시 모듈 가짜 provider 시험(노드 SG만·TLS·IAM 로그인·스냅샷 없음, AWS 접속 없음)
+        working-directory: terraform/modules/cache
         run: |
           terraform init -backend=false -input=false
           terraform test
