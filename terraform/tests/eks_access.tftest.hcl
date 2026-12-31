@@ -346,3 +346,26 @@ run "human_principal_follows_project_operator" {
     error_message = "전용 작업자를 켜면 Hermes 읽기 역할 신뢰 주체는 그 사용자여야 한다"
   }
 }
+
+# T4: 관리형 캐시는 기본 꺼짐이다. cache_enabled를 위 variables에 적지 않아 기본값 자체를 본다.
+run "cache_is_off_by_default" {
+  command = plan
+
+  assert {
+    condition     = length(module.cache) == 0 && output.cache_primary_endpoint == null && output.cache_connect_resource_arns == null
+    error_message = "cache_enabled 기본값에서는 캐시 자원이 하나도 없어야 한다"
+  }
+}
+
+run "cache_turns_on_with_one_switch" {
+  command = apply
+
+  variables {
+    cache_enabled = true
+  }
+
+  assert {
+    condition     = length(module.cache) == 1 && length(output.cache_connect_resource_arns) == 2
+    error_message = "cache_enabled를 켜면 캐시 하나와 접속 권한용 ARN 두 개가 나와야 한다"
+  }
+}
