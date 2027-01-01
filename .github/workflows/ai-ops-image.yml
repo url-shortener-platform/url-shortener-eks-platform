@@ -62,7 +62,7 @@ jobs:
           echo "IMAGE_TAG=sha-${GITHUB_SHA}-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_ENV"
       - name: 독립 ECR 전용 OIDC 인증
         if: inputs.publish
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # 버전 6.3.0
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # 버전 6.3.3
         with:
           role-to-assume: ${{ env.IMAGE_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
