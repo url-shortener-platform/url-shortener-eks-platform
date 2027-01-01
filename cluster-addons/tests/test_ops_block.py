@@ -25,7 +25,7 @@ def load_all(path):
 
 class PolicyTest(unittest.TestCase):
     def setUp(self):
-        self.policy, self.binding, self.allow, self.allow_binding = load_all(ADDONS / "ops-access/manifests/act-block-only.yaml")
+        self.policy, self.binding, self.allow, self.allow_binding, self.parts, self.parts_binding = load_all(ADDONS / "ops-access/manifests/act-block-only.yaml")
         self.exprs = " ".join(v["expression"] for d in (self.policy, self.allow) for v in d["spec"]["validations"])
 
     def test_scope_and_fail_closed(self):
@@ -58,8 +58,19 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(self.allow["spec"]["paramKind"], {"apiVersion": mw["apiVersion"], "kind": mw["kind"]})
         self.assertTrue(mw["spec"]["ipAllowList"]["sourceRange"])
 
+    def test_no_block_without_the_deny_part(self):
+        """ops-block이 안 깔렸거나 값이 다르면 차단 만들기를 거부한다: 막지 못했는데 성공으로 보고하지 않게."""
+        mw = next(d for d in load_all(ADDONS / "ops-block/manifests/ops-block.yaml") if d["metadata"]["name"] == "ops-block-deny")
+        spec = self.parts["spec"]
+        for k in ("failurePolicy", "paramKind", "matchConstraints", "matchConditions"):
+            self.assertEqual(spec[k], self.allow["spec"][k], k)
+        self.assertEqual([v["expression"] for v in spec["validations"]], [f"params.spec == {mw['spec']}"])
+        self.assertEqual(self.parts_binding["spec"], {
+            "policyName": self.parts["metadata"]["name"], "validationActions": ["Deny"],
+            "paramRef": {"name": "ops-block-deny", "namespace": mw["metadata"]["namespace"], "parameterNotFoundAction": "Deny"}})
+
     def test_policy_applies_before_the_permission(self):
-        for d in (self.policy, self.binding, self.allow, self.allow_binding):
+        for d in (self.policy, self.binding, self.allow, self.allow_binding, self.parts, self.parts_binding):
             self.assertEqual(d["metadata"]["annotations"]["argocd.argoproj.io/sync-wave"], "-1")
 
     def test_host_is_the_api_host(self):

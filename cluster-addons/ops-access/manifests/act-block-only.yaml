@@ -156,3 +156,50 @@ spec:
     namespace: url-shortener
     parameterNotFoundAction: Deny
   validationActions: [Deny]
+---
+# 403을 내는 부품이 실제로 있는지 본다. 없거나 목록이 비면 Traefik이 차단 경로를 빼 버려, 막지 못했는데 막았다고 보고하게 된다.
+# 이 파일(ops-access)은 자동으로 깔리고 ops-block은 따로 깔리므로 그 사이가 있을 수 있다(경계 검토).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ops-exec-act-block-parts
+  labels:
+    app.kubernetes.io/part-of: ops-agent
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: traefik.io/v1alpha1
+    kind: Middleware
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [traefik.io]
+        apiVersions: ["*"]
+        operations: [CREATE]
+        resources: [ingressroutes]
+    objectSelector:
+      matchLabels:
+        ops-exec/block: "true"
+  matchConditions:
+    - name: ops-exec-act-group
+      expression: "'ops-exec-act' in request.userInfo.groups"
+  validations:
+    - expression: "params.spec == {'ipAllowList': {'sourceRange': ['192.0.2.1/32']}}"
+      message: "ops-exec-act: 403을 내는 부품(ops-block-deny)이 정해진 값이 아니다"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ops-exec-act-block-parts
+  labels:
+    app.kubernetes.io/part-of: ops-agent
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  policyName: ops-exec-act-block-parts
+  paramRef:
+    name: ops-block-deny
+    namespace: url-shortener
+    parameterNotFoundAction: Deny
+  validationActions: [Deny]
