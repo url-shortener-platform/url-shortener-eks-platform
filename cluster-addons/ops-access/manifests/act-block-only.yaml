@@ -1,0 +1,205 @@
+# ops-exec-act 그룹이 만들 수 있는 IngressRoute를 "IP 하나를 403으로 막는 경로" 한 가지 꼴로 고정한다(ops-agent 7단계 T3).
+# 이 검사가 없으면 create 권한으로 허용 목록을 우회하는 경로를 만들 수 있다(2027-01-01 lab 실측: 미들웨어 없는 높은 우선순위
+# 경로를 만들자 허용 목록 밖 IP의 443이 403 → 200).
+# - 대상: 요청자 그룹에 ops-exec-act가 있을 때만. Argo·사람·다른 주체에는 영향 0.
+# - 막을 IP: 공인 IPv4 /32 하나. 사설·예약 대역(VPC 포함)과 허용 목록 미들웨어(아래 paramRef)에 든 IP는 거부한다.
+#   허용 목록을 이 파일에 베끼지 않고 실물을 읽으므로 목록이 바뀌면 같이 바뀐다. 목록을 못 읽으면 차단 만들기를 거부.
+#   NAT IP와 등록된 사용자 IP는 여기서 알 수 없다. ops-exec가 실행 전에 거른다.
+# - 개수: 이름이 block-01~block-20이라 동시에 20개를 넘지 못한다. 기한은 ops-block의 해제 작업이
+#   서버가 찍은 생성 시각 + ops-exec/minutes로 계산한다(24시간 합계는 ops-exec 장부가 센다).
+# - 미들웨어는 ops-block의 ops-block-deny 하나뿐이고, 뒤 서비스는 파드가 없는 ops-block-sink다.
+# - 칸 수를 먼저 세어, 빠진 칸도 식 오류가 아니라 정해진 사유로 거부한다. 식 오류도 거부(failurePolicy: Fail).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ops-exec-act-block-only
+  labels:
+    app.kubernetes.io/part-of: ops-agent
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"   # 권한(rbac.yaml)보다 먼저 건다
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [traefik.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: ["*"]
+  matchConditions:
+    - name: ops-exec-act-group
+      expression: "'ops-exec-act' in request.userInfo.groups"
+  variables:
+    - name: web
+      expression: "object.metadata.name.endsWith('-web')"
+    - name: ann
+      expression: "object.metadata.?annotations.orValue({})"
+    - name: route
+      expression: "object.spec.routes[0]"
+    # Host(`api.bidservice.store`) && ClientIP(`<IP>/32`) 를 ` 로 자르면 5조각이고 4번째가 주소다
+    - name: part
+      expression: "variables.route.match.split('`')"
+  validations:
+    - expression: "request.operation == 'CREATE' && request.resource.resource == 'ingressroutes'"
+      message: "ops-exec-act: 차단 경로 만들기만 할 수 있다(고치기·다른 종류 금지)"
+    - expression: >-
+        object.metadata.namespace == 'url-shortener' &&
+        object.metadata.name.matches('^block-(0[1-9]|1[0-9]|20)-(web|websecure)$')
+      message: "ops-exec-act: 차단 경로 이름은 block-01~block-20뿐이다"
+    - expression: >-
+        object.metadata.?labels.orValue({}) == {'ops-exec/block': 'true'} &&
+        size(object.metadata.?finalizers.orValue([])) == 0 &&
+        size(object.metadata.?ownerReferences.orValue([])) == 0
+      message: "ops-exec-act: 라벨은 ops-exec/block=true뿐이고 finalizer·소유자는 둘 수 없다"
+    - expression: >-
+        size(variables.ann) == 2 && variables.ann.all(k, k in ['ops-exec/request-id', 'ops-exec/minutes']) &&
+        variables.ann['ops-exec/request-id'].matches('^op-[0-9a-f]{8}$') &&
+        variables.ann['ops-exec/minutes'].matches('^([1-9]|[1-5][0-9]|60)$')
+      message: "ops-exec-act: 주석은 요청 번호와 허용 시간(1~60분)뿐이다"
+    - expression: >-
+        size(object.spec) == (variables.web ? 3 : 4) && object.spec.all(k, k in ['ingressClassName', 'entryPoints', 'routes', 'tls']) &&
+        object.spec.ingressClassName == 'traefik' &&
+        object.spec.entryPoints == [variables.web ? 'web' : 'websecure'] &&
+        (variables.web ? !has(object.spec.tls) : (has(object.spec.tls) && size(object.spec.tls) == 0)) &&
+        size(object.spec.routes) == 1
+      message: "ops-exec-act: class·포트·TLS가 차단 경로의 꼴과 다르다"
+    - expression: >-
+        size(variables.route) == 5 && variables.route.all(k, k in ['kind', 'match', 'priority', 'middlewares', 'services']) &&
+        variables.route.kind == 'Rule' &&
+        variables.route.priority == 100000 &&
+        variables.route.middlewares == [{'name': 'ops-block-deny'}]
+      message: "ops-exec-act: 우선순위 또는 미들웨어(ops-block-deny)가 다르다"
+    - expression: >-
+        size(variables.route.services) == 1 &&
+        size(variables.route.services[0]) == 2 && variables.route.services[0].all(k, k in ['name', 'port']) &&
+        variables.route.services[0].name == 'ops-block-sink' &&
+        variables.route.services[0].port == 80
+      message: "ops-exec-act: 연결 대상은 ops-block-sink:80뿐이다"
+    - expression: >-
+        size(variables.part) == 5 &&
+        variables.part[0] == 'Host(' &&
+        variables.part[1] == 'api.bidservice.store' &&
+        variables.part[2] == ') && ClientIP(' &&
+        variables.part[4] == ')' &&
+        isCIDR(variables.part[3]) &&
+        cidr(variables.part[3]).prefixLength() == 32 &&
+        cidr(variables.part[3]).ip().family() == 4 &&
+        string(cidr(variables.part[3])) == variables.part[3]
+      message: "ops-exec-act: 막는 대상은 API 호스트의 IPv4 /32 하나뿐이다"
+    - expression: >-
+        ['0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16', '172.16.0.0/12', '192.0.0.0/24',
+         '192.0.2.0/24', '192.88.99.0/24', '192.168.0.0/16', '198.18.0.0/15', '198.51.100.0/24', '203.0.113.0/24',
+         '224.0.0.0/3'].all(r, !cidr(r).containsCIDR(variables.part[3]))
+      message: "ops-exec-act: 사설·예약 대역은 막을 수 없다"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ops-exec-act-block-only
+  labels:
+    app.kubernetes.io/part-of: ops-agent
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  policyName: ops-exec-act-block-only
+  validationActions: [Deny]
+---
+# 허용 목록 대조만 따로 둔다. 매개변수(허용 목록 미들웨어)가 없으면 API 서버는 matchConditions를 보기 전에 거부한다.
+# 위 정책에 같이 두면 EKS를 새로 세울 때 Argo CD가 허용 목록을 포함한 Traefik 자원을 하나도 만들지 못한다(2027-01-01 lab 실측).
+# 그래서 차단 라벨이 붙은 객체만 대상으로 삼는다. 라벨은 위 정책이 강제하므로 빼고 지나갈 수 없다.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ops-exec-act-block-allowlist
+  labels:
+    app.kubernetes.io/part-of: ops-agent
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: traefik.io/v1alpha1
+    kind: Middleware
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [traefik.io]
+        apiVersions: ["*"]
+        operations: [CREATE]
+        resources: [ingressroutes]
+    objectSelector:
+      matchLabels:
+        ops-exec/block: "true"
+  matchConditions:
+    - name: ops-exec-act-group
+      expression: "'ops-exec-act' in request.userInfo.groups"
+  variables:
+    - name: part
+      expression: "object.spec.routes[0].match.split('`')"
+  validations:
+    - expression: >-
+        size(params.spec.ipAllowList.sourceRange) > 0 &&
+        params.spec.ipAllowList.sourceRange.all(r,
+          !cidr(r.contains('/') ? r : r + '/32').containsCIDR(variables.part[3]))
+      message: "ops-exec-act: 허용 목록에 든 IP는 막을 수 없다"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ops-exec-act-block-allowlist
+  labels:
+    app.kubernetes.io/part-of: ops-agent
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  policyName: ops-exec-act-block-allowlist
+  paramRef:
+    name: url-shortener-ipallowlist
+    namespace: url-shortener
+    parameterNotFoundAction: Deny
+  validationActions: [Deny]
+---
+# 403을 내는 부품이 실제로 있는지 본다. 없거나 목록이 비면 Traefik이 차단 경로를 빼 버려, 막지 못했는데 막았다고 보고하게 된다.
+# 이 파일(ops-access)은 자동으로 깔리고 ops-block은 따로 깔리므로 그 사이가 있을 수 있다(경계 검토).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ops-exec-act-block-parts
+  labels:
+    app.kubernetes.io/part-of: ops-agent
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: traefik.io/v1alpha1
+    kind: Middleware
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [traefik.io]
+        apiVersions: ["*"]
+        operations: [CREATE]
+        resources: [ingressroutes]
+    objectSelector:
+      matchLabels:
+        ops-exec/block: "true"
+  matchConditions:
+    - name: ops-exec-act-group
+      expression: "'ops-exec-act' in request.userInfo.groups"
+  validations:
+    - expression: "params.spec == {'ipAllowList': {'sourceRange': ['192.0.2.1/32']}}"
+      message: "ops-exec-act: 403을 내는 부품(ops-block-deny)이 정해진 값이 아니다"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ops-exec-act-block-parts
+  labels:
+    app.kubernetes.io/part-of: ops-agent
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  policyName: ops-exec-act-block-parts
+  paramRef:
+    name: ops-block-deny
+    namespace: url-shortener
+    parameterNotFoundAction: Deny
+  validationActions: [Deny]

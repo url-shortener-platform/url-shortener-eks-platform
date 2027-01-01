@@ -26,6 +26,9 @@ LOKI_SIZE = "ops/surface/prod/owned/loki.json"
 ACT_GROUP = "ops-exec-act"
 CLUSTER_ID = "urlshortener"
 
+# IP 차단 자리(7단계 T3): 20개 × 80·443
+BLOCK_NAMES = [f"block-{i:02d}-{p}" for i in range(1, 21) for p in ("web", "websecure")]
+
 # 서비스 프록시로 열어 둘 서비스:포트(네임스페이스별). 이 밖은 모두 거부여야 한다.
 PROXY_NAMES = {
     "monitoring": {
@@ -142,12 +145,16 @@ class OpsAccessRbacTest(unittest.TestCase):
                 w = WRITE_VERBS.intersection(r.get("verbs", []))
                 if w:
                     writes.append((kind, ns, name, sorted(w), r))
-        self.assertEqual(len(writes), 1, writes)
+        self.assertEqual(len(writes), 3, writes)
         kind, ns, name, verbs, rule = writes[0]
         self.assertEqual((kind, ns, name, verbs), ("Role", "url-shortener", ACT_GROUP, ["patch"]))
         self.assertEqual(rule, {"apiGroups": ["apps"], "resources": ["deployments"],
                                 "resourceNames": ["url-shortener-api"], "verbs": ["get", "patch"]})
-        self.assertEqual(self.rbac.roles[("Role", "url-shortener", ACT_GROUP)], [rule], "조치 Role은 규칙 하나뿐")
+        # IP 차단(7단계 T3): 만들기(내용은 act-block-only.yaml이 좁힘)와 정해진 이름 40개의 읽기·지우기. 고치기·목록은 없다
+        block = {"apiGroups": ["traefik.io"], "resources": ["ingressroutes"]}
+        self.assertEqual(self.rbac.roles[("Role", "url-shortener", ACT_GROUP)],
+                         [rule, {**block, "verbs": ["create"]}, {**block, "resourceNames": BLOCK_NAMES, "verbs": ["get", "delete"]}],
+                         "조치 Role은 이 셋뿐")
 
     def test_service_proxy_get_only_and_names_fixed(self):
         seen = {}
@@ -166,7 +173,8 @@ class OpsAccessRbacTest(unittest.TestCase):
         for (kind, ns, name), rules in self.rbac.roles.items():
             for r in rules:
                 if r.get("resourceNames"):
-                    self.assertTrue(set(r["verbs"]) <= {"get", "patch"}, (name, r))
+                    ok = {"get", "delete"} if r["resources"] == ["ingressroutes"] else {"get", "patch"}
+                    self.assertTrue(set(r["verbs"]) <= ok, (name, r))
 
     def test_effective_permissions_matrix(self):
         a = self.rbac.allowed
@@ -220,7 +228,7 @@ class OpsAccessRbacTest(unittest.TestCase):
         self.assertEqual((src["repoURL"], src["targetRevision"], src["path"]),
                          (PLATFORM_GIT, "main", "cluster-addons/ops-access/manifests"))
         self.assertEqual(sorted(p.name for p in (ADDONS / "ops-access/manifests").iterdir()),
-                         ["act-restart-only.yaml", "rbac.yaml"])
+                         ["act-block-only.yaml", "act-restart-only.yaml", "rbac.yaml"])
 
     def test_cluster_role_has_no_pods_log(self):
         rules = self.rbac.roles[("ClusterRole", None, READ_GROUP)]
@@ -379,12 +387,12 @@ class StorageLokiAlloyTest(unittest.TestCase):
     def test_alloy_values_narrow_rbac(self):
         v = self.chart_app("alloy", "alloy", "1.16.0")
         rbac = v["rbac"]
-        self.assertEqual(rbac["namespaces"], ["url-shortener"], "클러스터 범위 ClusterRole을 만들지 않는다")
+        self.assertEqual(rbac["namespaces"], ["url-shortener", "traefik"], "클러스터 범위 ClusterRole을 만들지 않는다")
         self.assertEqual(rbac["clusterRules"], [])
         self.assertEqual(rbac["rules"], [{"apiGroups": [""], "resources": ["pods", "pods/log"],
                                           "verbs": ["get", "list", "watch"]}])
         content = v["alloy"]["configMap"]["content"]
-        self.assertIn('names = ["url-shortener"]', content)
+        self.assertIn('names = ["url-shortener", "traefik"]', content)
         self.assertIn('url = "http://loki.monitoring.svc.cluster.local:3100/loki/api/v1/push"', content)
         self.assertNotIn("local.file_match", content, "노드 디렉터리 읽기 없음")
         self.assertEqual(v["controller"]["type"], "deployment")
@@ -410,7 +418,7 @@ class OpsRulesTest(unittest.TestCase):
 
     def test_rule_shape(self):
         self.assertEqual((self.doc["kind"], self.doc["metadata"]["namespace"]), ("PrometheusRule", "monitoring"))
-        self.assertEqual(set(self.rules), {"OpsVolumeUsageHigh", "OpsApiMemoryHigh", "OpsApiDown"})
+        self.assertEqual(set(self.rules), {"OpsVolumeUsageHigh", "OpsApiMemoryHigh", "OpsApiDown", "OpsBlockExpireStalled"})
         i7, i8 = self.rules["OpsVolumeUsageHigh"], self.rules["OpsApiMemoryHigh"]
         self.assertEqual(i7["for"], "5m")
         self.assertRegex(i7["expr"], r">\s*0\.85\s*$")
