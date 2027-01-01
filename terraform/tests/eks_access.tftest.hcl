@@ -118,6 +118,16 @@ override_resource {
   values = { arn = "arn:aws:iam::123456789012:policy/ops-eks-access-describe-only-boundary" }
 }
 
+override_resource {
+  target = aws_iam_policy.ops_block_read_boundary
+  values = { arn = "arn:aws:iam::123456789012:policy/ops-exec-block-read-boundary" }
+}
+
+override_resource {
+  target = aws_iam_role.ops_block_read
+  values = { arn = "arn:aws:iam::123456789012:role/ops-exec-block-read" }
+}
+
 # 로컬 terraform.tfvars(gitignore)가 있어도 시험 값이 이기도록 쓰는 변수를 모두 여기서 정한다.
 variables {
   aws_region                      = "ap-northeast-2"
@@ -292,6 +302,42 @@ run "roles_trust_and_minimal_iam" {
       aws_iam_role_policy_attachments_exclusive.eks_ops[k].role_name == r.name
     ])
     error_message = "세 역할의 관리 정책은 0개(exclusive 빈 목록)"
+  }
+}
+
+# IP 차단 제외 대조 역할(7단계 T3): 읽기 둘뿐이고 클러스터에는 들어가지 못한다.
+run "ip_block_read_role" {
+  command = apply
+
+  assert {
+    condition = jsondecode(aws_iam_role.ops_block_read.assume_role_policy).Statement == [
+      for s in jsondecode(aws_iam_role.eks_ops["ops-exec-eks-act"].assume_role_policy).Statement : merge(s, { Condition = { StringEquals = merge(s.Condition.StringEquals, {
+        "token.actions.githubusercontent.com:job_workflow_ref" = "url-shortener-platform/ops-exec/.github/workflows/ops-run-prod-block.yml@refs/heads/main"
+      }) } })
+    ]
+    error_message = "신뢰는 조치 역할과 같고 파일만 ops-run-prod-block.yml@main이어야 한다"
+  }
+  assert {
+    condition = jsondecode(aws_iam_role_policy.ops_block_read.policy).Statement == [
+      { Sid = "ReadRegisteredUserIps", Effect = "Allow", Action = "ssm:GetParametersByPath", Resource = ["arn:aws:ssm:ap-northeast-2:123456789012:parameter/ops/access/ip", "arn:aws:ssm:ap-northeast-2:123456789012:parameter/ops/access/ip/*"], Condition = { StringEquals = { "ssm:Recursive" = "false" } } },
+      { Sid = "DecryptOnlyThoseThroughSsm", Effect = "Allow", Action = "kms:Decrypt", Resource = "arn:aws:kms:ap-northeast-2:123456789012:key/*", Condition = { StringEquals = { "kms:ViaService" = "ssm.ap-northeast-2.amazonaws.com" }, StringLike = { "kms:EncryptionContext:PARAMETER_ARN" = "arn:aws:ssm:ap-northeast-2:123456789012:parameter/ops/access/ip/*" } } },
+      { Sid = "ListNatGateways", Effect = "Allow", Action = "ec2:DescribeNatGateways", Resource = "*", Condition = { StringEquals = { "aws:RequestedRegion" = "ap-northeast-2" } } },
+    ]
+    error_message = "제외 대조 역할의 권한은 등록 IP 읽기(복호화 포함)와 NAT 목록뿐이어야 한다"
+  }
+  assert {
+    condition = [for s in jsondecode(aws_iam_policy.ops_block_read_boundary.policy).Statement : s if s.Effect == "Deny"] == [
+      { Sid = "DenyEveryOtherAction", Effect = "Deny", NotAction = ["ec2:DescribeNatGateways", "kms:Decrypt", "ssm:GetParametersByPath"], Resource = "*" },
+    ] && aws_iam_role.ops_block_read.permissions_boundary == aws_iam_policy.ops_block_read_boundary.arn
+    error_message = "권한 경계가 세 동작 밖을 모두 거부해야 한다"
+  }
+  assert {
+    condition     = aws_iam_role_policies_exclusive.ops_block_read.policy_names == toset(["read-excluded-ips"]) && length(aws_iam_role_policy_attachments_exclusive.ops_block_read.policy_arns) == 0
+    error_message = "인라인 정책 하나, 관리 정책 0개로 고정돼야 한다"
+  }
+  assert {
+    condition     = alltrue([for e in values(aws_eks_access_entry.eks_ops) : e.principal_arn != aws_iam_role.ops_block_read.arn])
+    error_message = "이 역할에는 클러스터 접근 항목이 없어야 한다"
   }
 }
 
