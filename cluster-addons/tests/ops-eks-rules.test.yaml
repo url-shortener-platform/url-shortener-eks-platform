@@ -220,3 +220,46 @@ tests:
             exp_annotations:
               summary: "api 전체 다운: 준비된 api 파드가 0개"
               description: "url-shortener-api의 사용 가능한 파드가 3분 넘게 0개이거나 상태 지표가 없습니다. 파드·Deployment와 kube-state-metrics를 확인하세요."
+
+  # IP 차단 자동 해제(7단계 T3): 5분마다 성공하면 조용하다.
+  - interval: 30s
+    input_series:
+      - series: 'kube_cronjob_status_last_successful_time{namespace="ops-block", cronjob="ops-block-expire"}'
+        values: '0x10 300x10 600x10 900x10'
+    alert_rule_test:
+      - {eval_time: 10m, alertname: OpsBlockExpireStalled, exp_alerts: []}
+      - {eval_time: 20m, alertname: OpsBlockExpireStalled, exp_alerts: []}
+
+  # 마지막 성공(5분)에서 멈추면 10분 + 1분 뒤 발화. 다른 CronJob이 성공해도 가려지지 않는다.
+  - interval: 30s
+    input_series:
+      - series: 'kube_cronjob_status_last_successful_time{namespace="ops-block", cronjob="ops-block-expire"}'
+        values: '0x10 300x50'
+      - series: 'kube_cronjob_status_last_successful_time{namespace="ops-db", cronjob="other"}'
+        values: '0+30x60'
+    alert_rule_test:
+      - {eval_time: 15m, alertname: OpsBlockExpireStalled, exp_alerts: []}
+      - eval_time: 17m
+        alertname: OpsBlockExpireStalled
+        exp_alerts: &expire_stalled
+          - exp_labels:
+              namespace: ops-block
+              ai_ops: enabled
+              cluster_id: urlshortener
+              environment: production
+              service: ops-block-expire
+              workload: ops-block-expire
+              severity: critical
+            exp_annotations:
+              summary: "IP 차단 자동 해제가 멈춤: 10분 넘게 성공하지 못함"
+              description: "기한이 지난 차단이 풀리지 않을 수 있습니다. ops-block 네임스페이스의 CronJob ops-block-expire를 확인하세요."
+
+  # 지표가 없어도(한 번도 성공 못 함, kube-state-metrics 정지) 같은 알람 하나로 발화.
+  - interval: 30s
+    input_series:
+      - series: 'up{job="x"}'
+        values: '1x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: OpsBlockExpireStalled
+        exp_alerts: *expire_stalled

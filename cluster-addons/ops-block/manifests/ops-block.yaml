@@ -1,0 +1,250 @@
+# IP 차단(7단계 T3)에 미리 깔아 두는 것: 403을 내는 미들웨어, 빈 서비스, 기한이 지난 차단을 지우는 작업.
+# 차단 경로(IngressRoute block-NN-web·-websecure)는 여기 없다. ops-exec가 요청을 받아 만들고, 아래 작업이 지운다.
+# 손으로 모두 풀기: kubectl -n url-shortener delete ingressroute -l ops-exec/block=true
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ops-block
+  labels:
+    app.kubernetes.io/part-of: ops-agent
+    pod-security.kubernetes.io/enforce: restricted
+---
+# 아무도 통과하지 못하는 허용 목록. 192.0.2.1은 문서용 주소라 실제 접속자가 될 수 없다.
+# 빈 목록으로 두면 안 된다: Traefik이 미들웨어를 만들지 못해 차단 경로가 통째로 빠지고 그냥 통과한다(2027-01-01 lab 실측).
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: ops-block-deny
+  namespace: url-shortener
+  labels:
+    app.kubernetes.io/part-of: ops-agent
+spec:
+  ipAllowList:
+    sourceRange:
+      - 192.0.2.1/32
+---
+# 차단 경로의 연결 대상. 고르는 파드가 없어, 미들웨어가 잘못돼도 요청이 앱에 닿지 않는다.
+apiVersion: v1
+kind: Service
+metadata:
+  name: ops-block-sink
+  namespace: url-shortener
+  labels:
+    app.kubernetes.io/part-of: ops-agent
+spec:
+  ports:
+    - port: 80
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ops-block-expire
+  namespace: ops-block
+  labels:
+    app.kubernetes.io/part-of: ops-agent
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ops-block-expire
+  namespace: url-shortener
+  labels:
+    app.kubernetes.io/part-of: ops-agent
+rules:
+  - apiGroups: [traefik.io]
+    resources: [ingressroutes]
+    verbs: [list]
+  - apiGroups: [traefik.io]
+    resources: [ingressroutes]
+    resourceNames:
+      - block-01-web
+      - block-01-websecure
+      - block-02-web
+      - block-02-websecure
+      - block-03-web
+      - block-03-websecure
+      - block-04-web
+      - block-04-websecure
+      - block-05-web
+      - block-05-websecure
+      - block-06-web
+      - block-06-websecure
+      - block-07-web
+      - block-07-websecure
+      - block-08-web
+      - block-08-websecure
+      - block-09-web
+      - block-09-websecure
+      - block-10-web
+      - block-10-websecure
+      - block-11-web
+      - block-11-websecure
+      - block-12-web
+      - block-12-websecure
+      - block-13-web
+      - block-13-websecure
+      - block-14-web
+      - block-14-websecure
+      - block-15-web
+      - block-15-websecure
+      - block-16-web
+      - block-16-websecure
+      - block-17-web
+      - block-17-websecure
+      - block-18-web
+      - block-18-websecure
+      - block-19-web
+      - block-19-websecure
+      - block-20-web
+      - block-20-websecure
+    verbs: [delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ops-block-expire
+  namespace: url-shortener
+  labels:
+    app.kubernetes.io/part-of: ops-agent
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ops-block-expire
+subjects:
+  - kind: ServiceAccount
+    name: ops-block-expire
+    namespace: ops-block
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ops-block-expire
+  namespace: ops-block
+  labels:
+    app.kubernetes.io/part-of: ops-agent
+data:
+  expire.py: |
+    """기한이 지난 IP 차단 경로를 지운다(7단계 T3). CronJob ops-block-expire가 5분마다 돌린다.
+
+    기한 = API 서버가 찍은 생성 시각 + ops-exec/minutes(최대 60). 시간 칸이 없거나 이상하면 바로 지운다.
+    지금 시각도 API 서버 응답의 Date를 쓴다(노드 시계와 섞지 않음). 지울 때 uid를 걸어, 그 사이 같은 이름으로 새로 만든
+    차단은 건드리지 않는다. 기한이 지난 것이 하나라도 남으면 실패로 끝난다 → 마지막 성공 시각이 멈춰 알람이 울린다.
+    막은 IP는 출력하지 않는다.
+    """
+    import datetime as dt
+    import email.utils
+    import json
+    import os
+    import re
+    import ssl
+    import sys
+    import urllib.error
+    import urllib.request
+
+    NAME = re.compile(r"^block-(0[1-9]|1[0-9]|20)-(web|websecure)$")
+    MINUTES = re.compile(r"^([1-9]|[1-5][0-9]|60)$")
+    RID = re.compile(r"^op-[0-9a-f]{8}$")
+    PATH = "/apis/traefik.io/v1alpha1/namespaces/url-shortener/ingressroutes"
+    SA = "/var/run/secrets/kubernetes.io/serviceaccount/"
+
+
+    def expired(item, now):
+        """지울 것인가. 차단 자리 이름이 아니면 어떤 경우에도 지우지 않는다."""
+        meta = item["metadata"]
+        if not NAME.match(meta["name"]):
+            return False
+        minutes = (meta.get("annotations") or {}).get("ops-exec/minutes", "")
+        if not MINUTES.match(minutes):
+            return True
+        made = dt.datetime.fromisoformat(meta["creationTimestamp"].replace("Z", "+00:00"))
+        return now >= made + dt.timedelta(minutes=int(minutes))
+
+
+    def call(method, path, body=None):
+        url = "https://%s:%s%s" % (os.environ["KUBERNETES_SERVICE_HOST"], os.environ["KUBERNETES_SERVICE_PORT"], path)
+        with open(SA + "token", encoding="utf-8") as f:
+            head = {"Authorization": "Bearer " + f.read().strip(), "Content-Type": "application/json"}
+        req = urllib.request.Request(url, method=method, headers=head, data=json.dumps(body).encode() if body else None)
+        with urllib.request.urlopen(req, timeout=20, context=ssl.create_default_context(cafile=SA + "ca.crt")) as r:
+            return email.utils.parsedate_to_datetime(r.headers["Date"]), json.load(r)
+
+
+    def main(api=call):
+        now, got = api("GET", PATH)
+        blocks = [i for i in got["items"] if NAME.match(i["metadata"]["name"])]
+        failed = 0
+        for i in blocks:
+            if not expired(i, now):
+                continue
+            meta = i["metadata"]
+            rid = (meta.get("annotations") or {}).get("ops-exec/request-id", "")
+            label = "%s %s" % (meta["name"], rid if RID.match(rid) else "-")
+            try:
+                api("DELETE", PATH + "/" + meta["name"],
+                    {"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": {"uid": meta["uid"]}})
+                print("해제", label)
+            except urllib.error.HTTPError as e:
+                if e.code in (404, 409):  # 그 사이 사람이 지웠거나 새로 만들어졌다
+                    print("이미 바뀜", label)
+                else:
+                    failed += 1
+                    print("실패", label, e.code)
+            except OSError as e:  # 하나가 실패해도 나머지는 지운다
+                failed += 1
+                print("실패", label, type(e).__name__)
+        print("차단 %d개 확인, 실패 %d개" % (len(blocks), failed))
+        return 1 if failed else 0
+
+
+    if __name__ == "__main__":
+        sys.exit(main())
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: ops-block-expire
+  namespace: ops-block
+  labels:
+    app.kubernetes.io/part-of: ops-agent
+spec:
+  schedule: "*/5 * * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 240
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 120
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: ops-block-expire
+        spec:
+          serviceAccountName: ops-block-expire
+          automountServiceAccountToken: true
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            seccompProfile: {type: RuntimeDefault}
+          containers:
+            - name: expire
+              image: python:3.13-alpine@sha256:2dafa4c95926379dcc636436837cce19e084c7c42cf65f141e011529febca06e
+              command: [python3, -I, /opt/ops/expire.py]
+              env:
+                - {name: PYTHONDONTWRITEBYTECODE, value: "1"}
+              resources:
+                requests: {cpu: 20m, memory: 32Mi}
+                limits: {memory: 96Mi}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: {drop: [ALL]}
+              volumeMounts:
+                - {name: script, mountPath: /opt/ops, readOnly: true}
+          volumes:
+            - name: script
+              configMap: {name: ops-block-expire}
