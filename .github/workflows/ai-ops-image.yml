@@ -69,7 +69,7 @@ jobs:
           allowed-account-ids: ${{ env.AWS_ACCOUNT_ID }}
       - name: 독립 ECR 로그인
         if: inputs.publish
-        uses: aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd # 버전 2
+        uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # 버전 2
       - name: 검증한 같은 이미지를 등록하고 digest 확인
         if: inputs.publish
         run: |
