@@ -69,7 +69,7 @@ jobs:
           if dt.datetime.now(dt.timezone.utc) > na:
               stop("승인 유효 시각(카드 30분)이 지남. 호출 0회")
           PY
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # 버전 6.3.0
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # 버전 6.3.3
         with:
           role-to-assume: ${{ vars.ACCESS_APPLY_ROLE_ARN }}
           role-session-name: access-apply-${{ github.run_id }}

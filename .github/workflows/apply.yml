@@ -72,7 +72,7 @@ jobs:
         with:
           terraform_version: 1.14.7
           terraform_wrapper: false
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # 버전 6.3.0
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # 버전 6.3.3
         with:
           role-to-assume: ${{ vars.DNS_PLAN_ROLE_ARN }}
           role-session-name: dns-plan-${{ github.run_id }}
@@ -154,7 +154,7 @@ jobs:
         with:
           terraform_version: 1.14.7
           terraform_wrapper: false
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # 버전 6.3.0
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # 버전 6.3.3
         with:
           role-to-assume: ${{ vars.DNS_APPLY_ROLE_ARN }}
           role-session-name: dns-apply-${{ github.run_id }}
