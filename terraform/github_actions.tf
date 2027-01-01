@@ -12,7 +12,7 @@ removed {
 # GitHub Actions가 assume할 IAM Role
 module "github_actions_role" {
   source  = "terraform-aws-modules/iam/aws//modules/iam-role" # GitHub Actions용 IAM Role을 생성하는 모듈
-  version = "6.4.0"
+  version = "6.12.0"
 
   name            = "${var.project_name}-github-actions-role"
   use_name_prefix = false # 타임스탬프 suffix 방지
