@@ -216,6 +216,55 @@ rules:
     resources: [deployments]
     resourceNames: [url-shortener-api]
     verbs: [get, patch]
+  # IP 차단(7단계 T3). 만들기는 RBAC로 이름·내용을 좁힐 수 없어 act-block-only.yaml(입구 검사)이 좁힌다.
+  # 고치기(update·patch)는 없다. 지우기·읽기는 정해진 자리 20개(×80·443)의 이름만. 목록 조회는 없다.
+  - apiGroups: [traefik.io]
+    resources: [ingressroutes]
+    verbs: [create]
+  - apiGroups: [traefik.io]
+    resources: [ingressroutes]
+    resourceNames:
+      - block-01-web
+      - block-01-websecure
+      - block-02-web
+      - block-02-websecure
+      - block-03-web
+      - block-03-websecure
+      - block-04-web
+      - block-04-websecure
+      - block-05-web
+      - block-05-websecure
+      - block-06-web
+      - block-06-websecure
+      - block-07-web
+      - block-07-websecure
+      - block-08-web
+      - block-08-websecure
+      - block-09-web
+      - block-09-websecure
+      - block-10-web
+      - block-10-websecure
+      - block-11-web
+      - block-11-websecure
+      - block-12-web
+      - block-12-websecure
+      - block-13-web
+      - block-13-websecure
+      - block-14-web
+      - block-14-websecure
+      - block-15-web
+      - block-15-websecure
+      - block-16-web
+      - block-16-websecure
+      - block-17-web
+      - block-17-websecure
+      - block-18-web
+      - block-18-websecure
+      - block-19-web
+      - block-19-websecure
+      - block-20-web
+      - block-20-websecure
+    verbs: [get, delete]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
